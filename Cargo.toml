@@ -1,0 +1,23 @@
+[package]
+name = "roast"
+version = "1.0.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "interactions"
+path = "api/interactions.rs"
+
+[[bin]]
+name = "register"
+path = "src/register.rs"
+
+[dependencies]
+vercel_runtime = "2.4.1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+http-body-util = "0.1"
+ed25519-dalek = "2"
+hex = "0.4"
+rand = "0.9"
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
