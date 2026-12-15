@@ -1,6 +1,6 @@
 # Discord OpenRouter bot
 
-Use `/ask prompt:your question` for a private, single-turn answer. Prompts go to OpenRouter and the selected provider. Avoid sensitive data. The bot uses only `openrouter/free` and sets zero price caps. Free capacity and rate limits vary.
+Use `/roast user:@friend` for a public joke. The bot sends a random comedy topic to OpenRouter and adds the selected mention locally without pinging anyone. The bot uses only `openrouter/free` and sets zero price caps. Free capacity and rate limits vary.
 
 ## Setup
 
@@ -11,4 +11,5 @@ Use `/ask prompt:your question` for a private, single-turn answer. Prompts go to
 5. Run `pwsh -File register.ps1` locally. Enter your Discord bot token at the masked prompt. This registers the global command without storing the token on Vercel.
 6. Install the application on your server with the applications.commands scope. No privileged intents are needed.
 
-Discord signs incoming requests. The function acknowledges commands immediately and edits the private response in the background. No persistent gateway connection is required.
+Discord signs incoming requests. The function acknowledges commands immediately and edits the public response in the background. No persistent gateway connection is required.
+

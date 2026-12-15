@@ -39,18 +39,27 @@ test('no fallback after rate limit', async () => {
   assert.equal(calls, 1)
 })
 
-test('defer privately and edit original without mentions', async t => {
+test('defer publicly and edit original without mentions', async t => {
   const original = process.env.OPENROUTER_API_KEY
   delete process.env.OPENROUTER_API_KEY
   t.after(() => { if (original) process.env.OPENROUTER_API_KEY = original })
   const send = t.mock.method(globalThis, 'fetch', async () => new Response())
   let task
   const res = await handle(request({type:2, application_id:appId, token:'fake',
-    data:{name:'ask', options:[{name:'prompt', value:'hi'}]}}), p => task = p, publicKey)
-  assert.deepEqual(await res.json(), {type:5,data:{flags:64}})
+    data:{name:'roast', options:[{name:'user', type:6, value:'123456789012345678'}]}}), p => task = p, publicKey)
+  assert.deepEqual(await res.json(), {type:5})
   await task
   const [url, init] = send.mock.calls[0].arguments
   assert.ok(url.endsWith('/fake/messages/@original'))
+  assert.ok(JSON.parse(init.body).content.startsWith('<@123456789012345678> '))
   assert.equal(init.method,'PATCH')
   assert.deepEqual(JSON.parse(init.body).allowed_mentions.parse, [])
+})
+
+test('reject legacy ask and intensity options', async () => {
+  const user = {name:'user', type:6, value:'123456789012345678'}
+  for (const data of [{name:'ask'}, {name:'roast',options:[user,{name:'intensity'}]}]) {
+    const res = await handle(request({type:2, application_id:appId, data}), assert.fail, publicKey)
+    assert.equal((await res.json()).data.flags, 64)
+  }
 })

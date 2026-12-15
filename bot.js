@@ -19,13 +19,15 @@ export async function handle(request, schedule, key = publicKey) {
   }
   const event = JSON.parse(raw.toString())
   if (event.type === 1) return Response.json({type: 1})
-  const prompt = event.data?.options?.find(o => o.name === 'prompt')?.value
-  if (event.application_id !== appId || event.type !== 2 || event.data.name !== 'ask' ||
-      typeof prompt !== 'string' || !prompt.trim() || prompt.length > 2000) {
-    return Response.json({type: 4, data: {flags: 64, content: 'Use /ask with a question up to 2,000 characters.'}})
+  const options = event.data?.options ?? []
+  const target = options[0]?.value
+  if (event.application_id !== appId || event.type !== 2 || event.data?.name !== 'roast' ||
+      options.length !== 1 || options[0].name !== 'user' || options[0].type !== 6 ||
+      typeof target !== 'string' || !/^\d{17,20}$/.test(target)) {
+    return Response.json({type: 4, data: {flags: 64, content: 'Use /roast and select a friend.'}})
   }
-  schedule(reply(event.token, prompt))
-  return Response.json({type: 5, data: {flags: 64}})
+  schedule(reply(event.token, target))
+  return Response.json({type: 5})
 }
 
 export async function answer(prompt, apiKey, send = fetch) {
@@ -39,7 +41,7 @@ export async function answer(prompt, apiKey, send = fetch) {
         provider: {max_price: {prompt: 0, completion: 0, request: 0}},
         max_tokens: 800,
         messages: [
-          {role: 'system', content: 'Answer concisely in Discord Markdown under 1900 characters.'},
+          {role: 'system', content: 'Write one witty roast addressing a friend as you. Use a specific absurd comparison and a punchline in at most two sentences. Playful group chat banter only. Avoid slurs, appearance, sensitive traits, threats, names, tags and preambles.'},
           {role: 'user', content: prompt}
         ]
       })
@@ -52,8 +54,11 @@ export async function answer(prompt, apiKey, send = fetch) {
   return 'No free model could answer right now. Please try again later.'
 }
 
-async function reply(token, prompt) {
-  const content = await answer(prompt, process.env.OPENROUTER_API_KEY)
+async function reply(token, target) {
+  const topics = ['group chat timing', 'gaming skills', 'a tiny inconvenience', 'planning a night out', 'screen time', 'cooking', 'being late', 'the aux cord']
+  const topic = topics[Math.floor(Math.random() * topics.length)]
+  const joke = await answer('Roast me about ' + topic, process.env.OPENROUTER_API_KEY)
+  const content = ('<@' + target + '> ' + joke).slice(0, 2000).replace(/[\uD800-\uDBFF]$/, '')
   try {
     const res = await fetch('https://discord.com/api/v10/webhooks/' + appId + '/' + encodeURIComponent(token) + '/messages/@original', {
       method: 'PATCH', signal: AbortSignal.timeout(8000),
@@ -63,3 +68,4 @@ async function reply(token, prompt) {
     if (!res.ok) console.error('Discord HTTP', res.status)
   } catch { console.error('Discord reply failed') }
 }
+
