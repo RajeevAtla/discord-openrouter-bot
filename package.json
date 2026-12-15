@@ -1,0 +1,12 @@
+{
+  "name": "discord-openrouter-bot",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "test": "node --test",
+    "register": "node --env-file=.env register.js"
+  },
+  "dependencies": {
+    "@vercel/functions": "^4.0.1"
+  }
+}
