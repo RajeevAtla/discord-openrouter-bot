@@ -1,7 +1,7 @@
 use ed25519_dalek::{Signature, VerifyingKey};
 use http_body_util::{BodyExt, Limited};
-use rand::seq::IteratorRandom;
 use reqwest::Client;
+use roast::learning;
 use roast::APP;
 use serde_json::{json, Value};
 use std::{
@@ -74,7 +74,47 @@ async fn handler(req: Request, state: AppState) -> Reply {
     let Ok(event) = serde_json::from_slice::<Value>(&raw) else {
         return response(400, Value::Null);
     };
+    if event["type"] != 1 && !allowed(&event, std::env::var("DISCORD_GUILD_ID").ok().as_deref()) {
+        return private(json!({"content":"This bot is only available in its home server."}));
+    }
+    if event["type"] == 3 {
+        return component(&event, state);
+    }
     dispatch(event, state, finish)
+}
+
+fn allowed(event: &Value, guild: Option<&str>) -> bool {
+    guild.is_some_and(|id| {
+        !id.is_empty() && event["guild_id"] == id && event["application_id"] == APP
+    })
+}
+fn private(mut data: Value) -> Reply {
+    data["flags"] = json!(64);
+    response(200, json!({"type":4,"data":data}))
+}
+fn component(event: &Value, state: AppState) -> Reply {
+    if event["data"]["custom_id"] == "menu" {
+        return private(learning::menu());
+    }
+    let Some(change) = learning::parse(event) else {
+        return private(json!({"content":"Only the person roasted can rate this one."}));
+    };
+    let key = if matches!(change, learning::Change::Vote(..)) {
+        &event["message"]["id"]
+    } else {
+        &event["member"]["user"]["id"]
+    };
+    let (Some(id), Some(token)) = (key.as_str(), event["token"].as_str()) else {
+        return response(400, Value::Null);
+    };
+    let (id, token) = (id.to_owned(), token.to_owned());
+    state.wait_until(async move {
+        let text = learning::save(&HTTP, &id, change)
+            .await
+            .unwrap_or("Couldn't save that. Please try again.");
+        edit(&token, json!({"content":text,"components":[]})).await;
+    });
+    response(200, json!({"type":5,"data":{"flags":64}}))
 }
 
 fn dispatch<F: std::future::Future<Output = ()> + Send + 'static>(
@@ -109,22 +149,24 @@ fn dispatch<F: std::future::Future<Output = ()> + Send + 'static>(
     response(200, json!({"type":5}))
 }
 
-fn payload() -> Option<Value> {
-    let line = include_str!("../situations.txt")
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .choose(&mut rand::rng())?;
+fn payload(topic: usize, style: usize) -> Option<Value> {
+    let line = learning::topics().nth(topic)?;
+    let prompt = format!(
+        "{}\n{}",
+        include_str!("../prompt.txt"),
+        learning::STYLES.get(style)?
+    );
     Some(json!({"model":MODEL,"max_tokens":800,
  "provider":{"max_price":{"prompt":0,"completion":0,"request":0}},
- "messages":[{"role":"system","content":include_str!("../prompt.txt")},{"role":"user","content":line}]}))
+ "messages":[{"role":"system","content":prompt},{"role":"user","content":line}]}))
 }
 
-async fn generate() -> Option<String> {
+async fn generate(topic: usize, style: usize) -> Option<String> {
     let key = std::env::var("OPENROUTER_API_KEY").ok()?;
     let res = HTTP
         .post("https://openrouter.ai/api/v1/chat/completions")
         .bearer_auth(key.trim())
-        .json(&payload()?)
+        .json(&payload(topic, style)?)
         .send()
         .await
         .ok()?;
@@ -151,24 +193,33 @@ fn message(target: &str, joke: &str) -> Value {
 }
 
 async fn finish(token: String, target: String) {
-    let joke = tokio::time::timeout(Duration::from_secs(40), generate())
+    let (topic, style) = learning::pick(&HTTP, &target).await;
+    let joke = tokio::time::timeout(Duration::from_secs(38), generate(topic, style))
         .await
         .ok()
-        .flatten()
-        .unwrap_or_else(|| {
-            eprintln!("No usable free response");
-            "The roast machine took the night off. Try again later.".to_owned()
-        });
+        .flatten();
+    let body = if let Some(joke) = joke {
+        let mut body = message(&target, &joke);
+        body["components"] = learning::controls(style);
+        body
+    } else {
+        eprintln!("No usable free response");
+        json!({"content":"The roast machine took the night off. Try again later.","components":[{"type":1,"components":[{"type":2,"style":2,"custom_id":"menu","label":"My running jokes"}]}]})
+    };
+    edit(&token, body).await;
+}
+
+async fn edit(token: &str, body: Value) {
     let mut url =
         reqwest::Url::parse(&format!("https://discord.com/api/v10/webhooks/{APP}")).unwrap();
     url.path_segments_mut()
         .unwrap()
-        .extend([token.as_str(), "messages", "@original"]);
+        .extend([token, "messages", "@original"]);
     for attempt in 0..2 {
         match HTTP
             .patch(url.clone())
             .timeout(Duration::from_secs(7))
-            .json(&message(&target, &joke))
+            .json(&body)
             .send()
             .await
         {
@@ -198,7 +249,7 @@ mod tests {
     }
     #[test]
     fn free_only() {
-        let p = payload().unwrap();
+        let p = payload(0, 0).unwrap();
         assert_eq!(p["model"], "nvidia/nemotron-3-ultra-550b-a55b:free");
         assert_eq!(p["max_tokens"], 800);
         assert_eq!(
@@ -208,6 +259,14 @@ mod tests {
         assert!(include_str!("../situations.txt")
             .lines()
             .any(|l| l == p["messages"][1]["content"]));
+    }
+    #[test]
+    fn home_server_only() {
+        let e = json!({"application_id":APP,"guild_id":"123"});
+        assert!(allowed(&e, Some("123")));
+        assert!(!allowed(&e, Some("456")));
+        assert!(!allowed(&e, None));
+        assert!(!allowed(&json!({"application_id":APP}), Some("123")));
     }
     #[test]
     fn safe_output() {

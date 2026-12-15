@@ -1,6 +1,14 @@
 # Personalizing /roast
 
-**Keep the single command and let the target supply one incident.** For example, the target could volunteer “I made a spreadsheet to pick a restaurant and ordered from the same place again.” That gives the joke a specific contradiction without guessing what someone is like from their chat history.
+## Live behavior
+
+Any member of the configured server can open **My running jokes** on a new roast. The private menu changes only that member's choices. The bot samples one of their chosen fictional situations next time they are roasted. Without choices, or during a storage outage, it samples the full list. Public jokes may reveal the selected theme. OpenRouter receives the writing instructions and a prewritten situation. Vercel processes Discord interaction payloads, including the bot message on a button click.
+
+The target rates a roast with **Landed** or **Missed**. The bot selects between a revealing detail, comic timing and a double standard. Each style starts with one virtual hit and one virtual miss. Its sampling weight is the square of its smoothed hit rate plus 0.04. The floor keeps every style in rotation. Only the most recent 60 rated roasts count. A new rating for the same roast replaces the previous one. This changes prompt selection without training a model.
+
+A private Vercel Blob stores topic indices under secret-derived user hashes and votes under secret-derived message hashes. Each vote contains a style index and a yes/no value. No chat text, generated jokes or raw Discord IDs are stored there. Project administrators can access this store. **Forget my choices** removes the current topic entry. Discord retains public messages separately. Rotating the Blob token changes the hashes, so clear the previous state during a rotation. The store uses conditional writes to avoid overwriting concurrent changes.
+
+## Future option for custom anecdotes
 
 For a future opt-in flow, let the tagged person approve a public roast and submit a short anecdote through a Discord modal. Check that the submitter is the target and bind the request to the original server and channel. Explain who will see the result and where the text goes before submission. If they decline or the request expires, stop. Keep the anecdote in memory for that response only.
 
