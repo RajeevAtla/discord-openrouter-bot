@@ -8,7 +8,7 @@ The bot checks the configured server's readable channels for short first-person 
 
 Each person can have three automatic entries from the last 48 hours and five manual stories. Manual stories work server-wide. Use **Add a story** or **Apps → Remember this** on your own message. Submitting the form immediately saves the text. Edit or delete it with `/anecdotes`.
 
-If no applicable story exists the bot uses your selected **My running jokes** topics or the full list of fictional situations. When generating a personal roast, it sends one selected story to OpenRouter with zero-retention routing and data collection denied. Avoid sensitive details. This setup assumes server-specific permission from Discord and informed member consent.
+If no applicable story exists the bot uses your selected **My running jokes** topics or the full list of fictional situations. When generating a personal roast, it sends one selected story to OpenRouter. Zero retention is not guaranteed. Avoid sensitive details. This setup assumes server-specific permission from Discord and informed member consent.
 
 The person mentioned can click **Landed** or **Missed**. The latest rating per roast influences how often each of three writing styles appears across this server. Read [how personalization works](docs/personalization.md).
 
@@ -16,7 +16,7 @@ The person mentioned can click **Landed** or **Missed**. The latest rating per r
 
 The Rust function at `/api/interactions` verifies Discord's signature and timestamp before responding. It acknowledges the command immediately and uses Vercel's background task support to edit the original reply. The bot needs no gateway connection.
 
-Generation uses `nvidia/nemotron-3-ultra-550b-a55b:free` with zero price caps. Personal requests require zero-retention routing with data collection denied. If generation fails, the bot asks the user to retry. There is no paid fallback.
+Generation uses `nvidia/nemotron-3-ultra-550b-a55b:free` with zero price caps. Personal requests set `data_collection: deny`. If generation fails, the bot asks the user to retry. There is no paid fallback.
 
 ## Run checks
 
