@@ -22,7 +22,7 @@ pub fn menu() -> Value {
         .collect();
     json!({"content":"Pick 1–5 habits for your future public roasts. Only the prewritten situations go to OpenRouter. Your choices stay in private storage until you clear them.",
 "components":[{"type":1,"components":[{"type":3,"custom_id":"topics","min_values":1,"max_values":5,"options":options,"placeholder":"Choose your running jokes"}]},
-{"type":1,"components":[button("clear","Forget my choices")]}]})
+{"type":1,"components":[button("clear","Forget my choices"),button("story:list","My anecdotes")]}]})
 }
 fn button(id: &str, label: &str) -> Value {
     json!({"type":2,"style":2,"custom_id":id,"label":label})
@@ -110,13 +110,13 @@ fn apply(state: &mut Value, key: &str, change: &Change) -> &'static str {
     }
 }
 
-struct Store {
+pub(crate) struct Store {
     token: String,
     path: String,
     url: String,
 }
 impl Store {
-    fn new() -> Option<Self> {
+    pub(crate) fn new() -> Option<Self> {
         let token = std::env::var("BLOB_READ_WRITE_TOKEN").ok()?;
         let store = token.split('_').nth(3)?.to_ascii_lowercase();
         if store.is_empty() || !store.bytes().all(|b| b.is_ascii_alphanumeric()) {
@@ -127,16 +127,17 @@ impl Store {
         let url = format!("https://{store}.private.blob.vercel-storage.com/{path}");
         Some(Self { token, path, url })
     }
-    fn key(&self, kind: &str, id: &str) -> String {
+    pub(crate) fn key(&self, kind: &str, id: &str) -> String {
         format!(
             "{:x}",
             Sha256::digest(format!("{}:{kind}:{id}", self.token))
         )
     }
-    async fn read(&self, http: &Client) -> Option<(Value, Option<String>)> {
+    pub(crate) async fn read(&self, http: &Client) -> Option<(Value, Option<String>)> {
         let r = http
             .get(&self.url)
-            .query(&[("v", rand::random::<u64>())])
+            // Private Blob's uncached read is needed immediately after edits or deletion.
+            .query(&[("cache", "0")])
             .bearer_auth(&self.token)
             .timeout(Duration::from_secs(3))
             .send()
@@ -153,7 +154,12 @@ impl Store {
         let value = r.json::<Value>().await.ok()?;
         value.is_object().then_some((value, Some(tag)))
     }
-    async fn write(&self, http: &Client, state: &Value, tag: Option<String>) -> Option<bool> {
+    pub(crate) async fn write(
+        &self,
+        http: &Client,
+        state: &Value,
+        tag: Option<String>,
+    ) -> Option<bool> {
         let mut req = http
             .put("https://vercel.com/api/blob/")
             .query(&[("pathname", &self.path)])
@@ -198,7 +204,7 @@ pub async fn save(http: &Client, id: &str, change: Change) -> Option<&'static st
     }
     None
 }
-pub async fn pick(http: &Client, target: &str) -> (usize, usize) {
+pub async fn pick(http: &Client, target: &str) -> (usize, usize, Option<String>) {
     let state = async {
         let store = Store::new()?;
         let (state, _) = store.read(http).await?;
@@ -216,7 +222,12 @@ pub async fn pick(http: &Client, target: &str) -> (usize, usize) {
         .unwrap_or_else(|| rand::random_range(0..topics().count()));
     let w = weights(&state.0);
     let style = *[0usize, 1, 2].choose_weighted(&mut rng, |i| w[*i]).unwrap();
-    (topic, style)
+    let story = state.0["stories"][&state.1]
+        .as_array()
+        .and_then(|items| items.choose(&mut rng))
+        .and_then(|item| item["text"].as_str())
+        .and_then(crate::stories::clean);
+    (topic, style, story)
 }
 
 #[cfg(test)]
@@ -238,6 +249,32 @@ mod tests {
         assert_eq!(actual, data);
         assert_eq!(store.write(&http, &json!({}), tag).await, Some(true));
         assert_eq!(store.read(&http).await.unwrap().0, json!({}));
+        use crate::stories::{manage, Action};
+        let sample = "I studied my keyboard instead of studying math";
+        let result = manage(
+            &http,
+            "test",
+            Action::Save {
+                previous: "new".into(),
+                text: sample.into(),
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["embeds"][0]["fields"][0]["value"], sample);
+        assert_eq!(pick(&http, "test").await.2.as_deref(), Some(sample));
+        assert_eq!(pick(&http, "other").await.2, None);
+        let (state, _) = store.read(&http).await.unwrap();
+        let id = state["stories"][store.key("user", "test")][0]["id"]
+            .as_str()
+            .unwrap();
+        manage(&http, "test", Action::Delete(id.to_owned()))
+            .await
+            .unwrap();
+        assert_eq!(pick(&http, "test").await.2, None);
+        let (state, tag) = store.read(&http).await.unwrap();
+        assert!(!state.to_string().contains(sample));
+        assert_eq!(store.write(&http, &json!({}), tag).await, Some(true));
     }
     #[test]
     fn feedback_is_bounded_and_replaceable() {

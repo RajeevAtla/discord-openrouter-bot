@@ -38,6 +38,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if saved["name"] != "roast" {
         return Err("Unexpected registration response".into());
     }
+    if let Ok(guild) = std::env::var("DISCORD_GUILD_ID") {
+        if guild.is_empty() || !guild.bytes().all(|c| c.is_ascii_digit()) {
+            return Err("Invalid guild ID".into());
+        }
+        let guild_url =
+            format!("https://discord.com/api/v10/applications/{APP}/guilds/{guild}/commands");
+        for command in [
+            json!({"name":"Remember this","type":3}),
+            json!({"name":"anecdotes","type":1,"description":"Privately add, review or delete your own roast stories"}),
+        ] {
+            let result: Value = http
+                .post(&guild_url)
+                .header("Authorization", &auth)
+                .json(&command)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
+            if result["name"] != command["name"] || result["type"] != command["type"] {
+                return Err("Unexpected guild command response".into());
+            }
+        }
+        println!("Registered Remember this and /anecdotes");
+    } else {
+        eprintln!("Set DISCORD_GUILD_ID to register the private anecdote commands.");
+    }
     if let Some(id) = old {
         http.delete(format!("{url}/{id}"))
             .header("Authorization", &auth)

@@ -2,15 +2,17 @@
 
 ## Live behavior
 
-Any member of the configured server can open **My running jokes** on a new roast. The private menu changes only that member's choices. The bot samples one of their chosen fictional situations next time they are roasted. Without choices, or during a storage outage, it samples the full list. Public jokes may reveal the selected theme. OpenRouter receives the writing instructions and a prewritten situation. Vercel processes Discord interaction payloads, including the bot message on a button click.
+The bot randomly selects an approved story belonging to the person being roasted. Without a story, the bot uses the member's selected fictional situations from **My running jokes**. Without choices, or during a storage outage, it samples the full list of fictional situations. Vercel processes Discord interaction payloads, including a selected message or button context.
 
 The target rates a roast with **Landed** or **Missed**. The bot selects between a revealing detail, comic timing and a double standard. Each style starts with one virtual hit and one virtual miss. Its sampling weight is the square of its smoothed hit rate plus 0.04. The floor keeps every style in rotation. Only the most recent 60 rated roasts count. A new rating for the same roast replaces the previous one. This changes prompt selection without training a model.
 
-A private Vercel Blob stores topic indices under secret-derived user hashes and votes under secret-derived message hashes. Each vote contains a style index and a yes/no value. No chat text, generated jokes or raw Discord IDs are stored there. Project administrators can access this store. **Forget my choices** removes the current topic entry. Discord retains public messages separately. Rotating the Blob token changes the hashes, so clear the previous state during a rotation. The store uses conditional writes to avoid overwriting concurrent changes.
+A private Vercel Blob stores topic indices and approved story text under secret-derived user hashes and votes under secret-derived message hashes. Each vote contains a style index and a yes/no value. Project administrators can access this store. **Forget my choices** removes the topic entry only. Discord retains public messages separately. Rotating the Blob token changes the hashes, so clear the previous state during a rotation. The store uses uncached reads and conditional writes.
 
-## Future option for custom anecdotes
+## Approved anecdotes
 
-For a future opt-in flow, let the tagged person approve a public roast and submit a short anecdote through a Discord modal. Check that the submitter is the target and bind the request to the original server and channel. Explain who will see the result and where the text goes before submission. If they decline or the request expires, stop. Keep the anecdote in memory for that response only.
+Use **Apps → Remember this** on your own message to prefill a private form, or add a story directly with /anecdotes. Only the form submission requests an AI draft. Personal prompts require OpenRouter provider settings `zdr: true` and `data_collection: deny`. If no suitable route responds, a local draft uses a sentence from the submission. Manual edits go directly to preview. Draft previews live in ephemeral Discord responses. The bot saves only approved text, an update timestamp and a random revision ID. Revisions protect against stale edits and deletion buttons.
+
+Use /anecdotes to see or remove each of your five entries. Saved stories remain until deleted or replaced, independently of the source message. Deletion cannot retract public replies or stop an in-flight generation. An approved story may be quoted verbatim in the local fallback. Only share your own harmless experiences.
 
 ## Why history and vectors are poor fits
 
