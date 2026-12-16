@@ -1,4 +1,5 @@
 target/
+roast-speed.csv
 node_modules/
 .env*
 *.log

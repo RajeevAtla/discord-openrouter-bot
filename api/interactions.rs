@@ -156,9 +156,13 @@ fn payload(topic: usize, style: usize) -> Option<Value> {
         include_str!("../prompt.txt"),
         learning::STYLES.get(style)?
     );
-    Some(json!({"model":MODEL,"max_tokens":800,
- "provider":{"max_price":{"prompt":0,"completion":0,"request":0}},
- "messages":[{"role":"system","content":prompt},{"role":"user","content":line}]}))
+    Some(json!({
+        "model": MODEL,
+        "max_tokens": 800,
+        "reasoning": {"enabled": false},
+        "provider": {"max_price": {"prompt": 0, "completion": 0, "request": 0}},
+        "messages": [{"role":"system","content":prompt},{"role":"user","content":line}]
+    }))
 }
 
 async fn generate(topic: usize, style: usize) -> Option<String> {
@@ -252,6 +256,7 @@ mod tests {
         let p = payload(0, 0).unwrap();
         assert_eq!(p["model"], "nvidia/nemotron-3-ultra-550b-a55b:free");
         assert_eq!(p["max_tokens"], 800);
+        assert_eq!(p["reasoning"], json!({"enabled": false}));
         assert_eq!(
             p["provider"]["max_price"],
             json!({"prompt":0,"completion":0,"request":0})
