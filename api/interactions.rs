@@ -47,7 +47,7 @@ fn response(status: u16, data: Value) -> Reply {
 }
 
 async fn handler(req: Request, state: AppState) -> Reply {
-    if req.method() == "GET" && req.uri().query() == Some("mentions=1") {
+    if req.method() == "GET" && matches!(req.uri().query(), Some("mentions=1" | "tick=1")) {
         let Ok(secret) = std::env::var("CRON_SECRET") else {
             return response(401, Value::Null);
         };
@@ -59,7 +59,7 @@ async fn handler(req: Request, state: AppState) -> Reply {
         {
             return response(401, Value::Null);
         }
-        return match mentions::refresh(&HTTP).await {
+        return match mentions::refresh(&HTTP, req.uri().query() == Some("tick=1")).await {
             Ok(()) => response(200, json!({"ok":true})),
             Err(reason) => {
                 eprintln!("Mention refresh failed: {reason}");
@@ -102,7 +102,7 @@ async fn handler(req: Request, state: AppState) -> Reply {
     if event["type"] == 2 && event["data"]["name"] == "Remember this" && event["data"]["type"] == 3
     {
         return match stories::own_message(&event){
-            Some(text)=>response(200,stories::modal("draft:new",text)),
+            Some(text)=>response(200,stories::modal("store:new",text)),
             None=>private(stories::notice("Select your own text message. Forwarded messages and attachments aren't supported.")),
         };
     }
@@ -118,27 +118,12 @@ async fn handler(req: Request, state: AppState) -> Reply {
         }
     }
     if event["type"] == 3 {
-        if let Some(reference) = event["data"]["custom_id"]
-            .as_str()
-            .and_then(|s| s.strip_prefix("mention:"))
-        {
-            let (Some(user), Some(token)) = (
-                event["member"]["user"]["id"].as_str(),
-                event["token"].as_str(),
-            ) else {
-                return response(400, Value::Null);
-            };
-            let (user, token, reference) =
-                (user.to_owned(), token.to_owned(), reference.to_owned());
-            state.wait_until(async move{
-                let result=mentions::review(&HTTP,&user,&reference).await.unwrap_or_else(||stories::notice("That message is no longer available. Try Remember this on your own message."));
-                edit(&token,result).await;
-            });
-            return response(200, json!({"type":5,"data":{"flags":64}}));
-        }
         return component(&event, state);
     }
-    dispatch(event, state, finish)
+    let channel = event["channel_id"].as_str().unwrap_or_default().to_owned();
+    dispatch(event, state, move |token, target| {
+        finish(token, target, channel)
+    })
 }
 
 fn allowed(event: &Value, guild: Option<&str>) -> bool {
@@ -157,14 +142,13 @@ fn story_action(e: &Value, state: AppState, action: &str) -> Reply {
     };
     let (op, id) = action.split_once(':').unwrap_or((action, ""));
     let embed = &e["message"]["embeds"][0];
-    let draft = embed["description"].as_str().and_then(stories::clean);
     let invalid = || {
         private(stories::notice(
             "That draft isn't available. Start again with My anecdotes.",
         ))
     };
     let task = match op {
-        "new" => return response(200, stories::modal("draft:new", "")),
+        "new" => return response(200, stories::modal("store:new", "")),
         "edit" => {
             let Some((version, index)) = id.split_once(':') else {
                 return invalid();
@@ -175,66 +159,35 @@ fn story_action(e: &Value, state: AppState, action: &str) -> Reply {
             let Some(text) = embed["fields"][i]["value"].as_str() else {
                 return invalid();
             };
-            return response(200, stories::modal(&format!("manual:{version}"), text));
+            return response(200, stories::modal(&format!("store:{version}"), text));
         }
-        "revise" => {
-            let Some(text) = draft else { return invalid() };
-            return response(200, stories::modal(&format!("manual:{id}"), &text));
-        }
-        "cancel" => {
-            return response(
-                200,
-                json!({"type":7,"data":{"content":"Discarded. Nothing saved.","embeds":[],"components":[]}}),
-            )
-        }
-        "manual" | "draft" if e["type"] == 5 => {
-            let input = &e["data"]["components"][0]["component"];
-            let Some(text) = input["value"].as_str().and_then(stories::clean) else {
+        "store" if e["type"] == 5 => {
+            let Some(text) = e["data"]["components"][0]["component"]["value"]
+                .as_str()
+                .and_then(stories::clean)
+            else {
                 return private(stories::notice(
-                    "Use 8–180 characters without mentions, links, long numbers or formatting.",
+                    "Use 8–180 characters without mentions, links or long numbers.",
                 ));
             };
-            if op == "manual" {
-                return private(stories::preview(&text, id, false));
-            }
-            let token = token.to_owned();
-            let id = id.to_owned();
-            state.wait_until(async move {
-                let generated = tokio::time::timeout(Duration::from_secs(35), summarize(&text))
-                    .await
-                    .ok()
-                    .flatten();
-                let summary = generated.clone().unwrap_or_else(|| local_draft(&text));
-                edit(&token, stories::preview(&summary, &id, generated.is_none())).await;
-            });
-            return response(200, json!({"type":5,"data":{"flags":64}}));
-        }
-        "list" => Action::List,
-        "delete" => Action::Delete(id.to_owned()),
-        "save" => {
-            let Some(text) = draft else { return invalid() };
             Action::Save {
                 previous: id.to_owned(),
                 text,
             }
         }
+        "list" => Action::List,
+        "delete" => Action::Delete(id.to_owned()),
+        "remove" => Action::Remove(id.to_owned()),
         _ => return invalid(),
     };
     let (user, token) = (user.to_owned(), token.to_owned());
-    let replace = matches!(task, Action::Save { .. } | Action::Delete(_));
+    let replace = matches!(task, Action::Remove(_) | Action::Delete(_));
     state.wait_until(async move {
         let mut result = stories::manage(&HTTP, &user, task)
             .await
             .unwrap_or_else(|| {
                 stories::notice("Storage unavailable. Please reopen My anecdotes and try again.")
             });
-        if !replace {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(9),
-                mentions::suggest(&HTTP, &user, &mut result),
-            )
-            .await;
-        }
         if result["embeds"].is_null() {
             result["embeds"] = json!([])
         }
@@ -259,33 +212,13 @@ fn personal_request(text: &str, instruction: &str) -> Value {
         {"role":"user","content":json!({"story":text}).to_string()}]);
     body
 }
-async fn summarize(text: &str) -> Option<String> {
-    let request=personal_request(text,"Condense the speaker's own harmless incident into one factual first-person sentence of 8 to 160 characters. Keep the revealing detail. Don't infer a personality or invent anything. Output the sentence only.");
-    stories::clean(&complete(request).await?)
-}
-fn local_draft(text: &str) -> String {
-    let line = text
-        .split(". ")
-        .max_by_key(|line| line.len())
-        .unwrap_or(text);
-    stories::clean(line).unwrap_or_else(|| text.to_owned())
-}
-fn local_roast(text: &str, style: usize) -> String {
-    let line = text.trim_end_matches(['.', '!', '?']);
-    let tag = match style {
-        0 => "you could've left out half the details and still lost the case",
-        1 => "how much time passed between doing that and deciding we needed to know",
-        _ => "and somehow you're still the one giving advice",
-    };
-    format!("“{line}” — {tag}")
-}
 async fn generate(topic: usize, style: usize, story: Option<&str>) -> Option<String> {
     let Some(text) = story else {
         return complete(payload(topic, style)?).await;
     };
-    let instruction=format!("{}\n{}\nUse only this approved anecdote as the premise. Don't invent other incidents. Do not quote the full story.",include_str!("../prompt.txt"),learning::STYLES.get(style)?);
+    let instruction=format!("{}\n{}\nUse this harmless incident as the premise. Skip personal or sensitive details. Don't invent other incidents. Do not quote the full story.",include_str!("../prompt.txt"),learning::STYLES.get(style)?);
     let result = complete(personal_request(text, &instruction)).await?;
-    stories::clean(&result)
+    stories::clean(&result).filter(|j| !j.to_lowercase().contains(&text.to_lowercase()))
 }
 fn component(event: &Value, state: AppState) -> Reply {
     if event["data"]["custom_id"] == "menu" {
@@ -391,16 +324,15 @@ fn message(target: &str, joke: &str) -> Value {
     json!({"content":content,"allowed_mentions":{"parse":[]}})
 }
 
-async fn finish(token: String, target: String) {
-    let (topic, style, story) = learning::pick(&HTTP, &target).await;
+async fn finish(token: String, target: String, channel: String) {
+    let (topic, style, story) = learning::pick(&HTTP, &target, &channel).await;
     let joke = tokio::time::timeout(
-        Duration::from_secs(38),
+        Duration::from_secs(34),
         generate(topic, style, story.as_deref()),
     )
     .await
     .ok()
-    .flatten()
-    .or_else(|| story.as_deref().map(|s| local_roast(s, style)));
+    .flatten();
     let body = if let Some(joke) = joke {
         let mut body = message(&target, &joke);
         body["components"] = learning::controls(style);
@@ -452,21 +384,6 @@ mod tests {
         );
         assert_eq!(body["reasoning"]["enabled"], false);
         assert_eq!(body["model"], MODEL);
-    }
-    #[tokio::test]
-    async fn manual_edit_requires_approval() {
-        let e = json!({"type":5,"member":{"user":{"id":"1"}},"token":"test","data":{"components":[{"type":18,"component":{"type":4,"value":"I ate the last slice"}}]}});
-        let preview = body(story_action(&e, state(), "manual:new")).await;
-        assert_eq!(preview["type"], 4);
-        assert_eq!(preview["data"]["flags"], 64);
-        assert_eq!(
-            preview["data"]["components"][0]["components"][0]["custom_id"],
-            "story:save:new"
-        );
-        assert_eq!(
-            preview["data"]["embeds"][0]["description"],
-            "I ate the last slice"
-        );
     }
     #[test]
     fn signed_raw_body() {

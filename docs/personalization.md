@@ -1,42 +1,19 @@
-# Personalizing /roast
+# Automatic anecdotes
 
-## Live behavior
+## Scheduler setup
 
-### Automatic story suggestions
+The daily Vercel cron invokes /api/schedule around 15:00 UTC. It batches delayed messages for 30-second UTC slots through 17:00 UTC the following day, using an idempotency key per slot. The queue consumer calls the production Rust endpoint with CRON_SECRET. Set this to a random secret and enable Vercel system environment variables. On initial deployment, send an authenticated GET to /api/schedule with a bearer token matching CRON_SECRET. Adding ?test=1 queues about 90 seconds of checks. Verify the scheduled and expected counts agree and inspect /api/tick logs. Scheduling is best effort. Vercel quotas, retries, Discord rate limits, search indexing and downtime can delay or skip a refresh.
 
-Vercel Cron runs a protected refresh daily at approximately 15:00 UTC. The detector searches up to 1,000 recent user messages from the last 48 hours across readable server channels. It skips bots, webhooks, forwarded content and questions. Search indexing, rate limits and the function timeout can reduce coverage. The private Blob index keeps up to three channel and message ID pairs per hashed author, replaced on each successful run. References older than 48 hours are ignored even during an outage.
+The private queue carries timestamps only. The 30-second job looks back two minutes to tolerate indexing delays, checking up to 100 results. Empty checks skip Blob access. A daily reconciliation checks up to 1,000 messages over 48 hours. Both use conditional writes. Keep the daily schedule active to replenish the queue. Removing the cron stops replenishment but already scheduled jobs can run until the batch ends.
 
-Opening /anecdotes with an available story slot searches up to 100 of that member's recent messages. Cached references are a fallback when live search fails. Review fetches the source again, checks authorship and shows a private local preview. Only an approved story can be used for a public roast. Discarding the preview does not delete the source, which can still appear until it expires.
+## Per-user storage and deletion
 
-The bot randomly selects an approved story belonging to the person being roasted. Without a story, the bot uses the member's selected fictional situations from **My running jokes**. Without choices, or during a storage outage, it samples the full list of fictional situations. Vercel processes Discord interaction payloads, including a selected message or button context.
+Vercel Blob stores up to three channel and message ID pairs per hashed author. The detector ignores bots, webhooks, forwarded messages, questions, links, mentions of other people and some sensitive terms. This heuristic can still misclassify messages. Before using an automatic entry the bot fetches the current source, verifies the author and original channel and checks the filters again. The active window is 48 hours. Removing an entry records its message ID under that user's hash to prevent re-import. Older exclusions are pruned on that user's next removal.
+
+Manual entries store text, a random revision ID and update time. Submit saves immediately. They remain until edited or deleted and can appear across the server. Removing an entry cannot retract past replies or cancel generation in progress. Admins with private store access can read saved information. Changing the Blob token changes the hashes, so clean up old data when rotating it.
+
+The selected anecdote goes to OpenRouter for generation with provider settings `zdr: true` and `data_collection: deny`. No paid fallback is allowed. No background model calls run during indexing. Discord mentions are added locally with notifications disabled.
+
+## Feedback
 
 The target rates a roast with **Landed** or **Missed**. The bot selects between a revealing detail, comic timing and a double standard. Each style starts with one virtual hit and one virtual miss. Its sampling weight is the square of its smoothed hit rate plus 0.04. The floor keeps every style in rotation. Only the most recent 60 rated roasts count. A new rating for the same roast replaces the previous one. This changes prompt selection without training a model.
-
-A private Vercel Blob stores topic indices and approved story text under secret-derived user hashes and votes under secret-derived message hashes. Each vote contains a style index and a yes/no value. Project administrators can access this store. **Forget my choices** removes the topic entry only. Discord retains public messages separately. Rotating the Blob token changes the hashes, so clear the previous state during a rotation. The store uses uncached reads and conditional writes.
-
-## Approved anecdotes
-
-Use **Apps → Remember this** on your own message to prefill a private form, or add a story directly with /anecdotes. Only the form submission requests an AI draft. Personal prompts require OpenRouter provider settings `zdr: true` and `data_collection: deny`. If no suitable route responds, a local draft uses a sentence from the submission. Manual edits go directly to preview. Draft previews live in ephemeral Discord responses. The bot saves only approved text, an update timestamp and a random revision ID. Revisions protect against stale edits and deletion buttons.
-
-Use /anecdotes to see or remove each of your five entries. Saved stories remain until deleted or replaced, independently of the source message. Deletion cannot retract public replies or stop an in-flight generation. An approved story may be quoted verbatim in the local fallback. Only share your own harmless experiences.
-
-## Why history and vectors are poor fits
-
-The [Discord Developer Policy, rules 16, 20 and 21](https://discord.com/developers/docs/policies-and-agreements/developer-policy) prohibits profiling users and mining or scraping Discord data. It also requires Discord’s express permission to train AI on API message content. Generating one reply is inference, but scanning someone’s posts to infer habits still raises the profiling issue even if nothing is saved. Server admin approval or user opt-in does not override these restrictions.
-
-| Approach | Work before generation | Practical limits |
-| --- | --- | --- |
-| Target submits an anecdote | No history lookup or embedding call | Waiting for the person is the main added delay. The interaction supplies the text. |
-| Read recent channel history | One REST request per page of up to 100 messages | A busy channel may yield no relevant posts and expose unrelated conversations. Guild search can return HTTP 202 while indexing. |
-| Store per-user vectors | Ingest and embed messages ahead of time, then embed the query and search at request time | Retrieval can be quick, but needs ongoing updates, access checks and deletion across source records, vectors and backups. A generic roast request also gives semantic search little to match. |
-
-**Permissions.** Manual submissions work without privileged message access. [Discord server search](https://docs.discord.com/developers/resources/message#search-guild-messages) requires Read Message History and is subject to Message Content Intent restrictions. Only channels visible to the bot are eligible.
-
-**Latency.** [Discord requires an initial response within three seconds](https://docs.discord.com/developers/interactions/receiving-and-responding#followup-messages). Open the modal as the target’s button response, then defer the separate modal submission immediately before calling the model. Interaction tokens last 15 minutes. Set a shorter model timeout within the Vercel function limit. Measure acknowledgement and generation times separately at the median and 95th percentile. These are architectural estimates, not measured timings.
-
-## Privacy checks before launch
-
-- Publish a privacy policy in the Developer Portal and make it accessible from the bot. Describe public output, recipients, retention and how to request correction or deletion. Delete unnecessary data promptly. See [Discord Developer Terms, API data and service providers](https://support-dev.discord.com/hc/en-us/articles/8562894815383-Discord-Developer-Terms-of-Service).
-- Verify a permitted sharing basis for OpenRouter and downstream providers. Discord requires written restrictions for service providers. If relying on express user direction, it must concern that user’s own data and be demonstrable. A friend invoking the command cannot supply that direction for the target.
-- Check [OpenRouter’s data handling](https://openrouter.ai/docs/guides/privacy/data-collection) and the actual free endpoint’s training and retention settings. Require no training and zero data retention for this feature. If a compatible free route is unavailable or sharing terms are unresolved, skip external personalization.
-- Send only the approved incident. Keep names, IDs, links, third-party details and sensitive topics out of prompts. Add the target locally with pings disabled. Exclude request bodies, prompts, tokens and replies from logs and error trackers. Remind users that the public reply can remain in Discord after the bot discards its input.

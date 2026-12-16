@@ -1,4 +1,4 @@
-//! User-approved, bounded anecdotes. Only the saved summaries live in Blob.
+//! Manual entries and automatic stories backed by live Discord references.
 use crate::learning::Store;
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -47,23 +47,13 @@ pub fn modal(id: &str, initial: &str) -> Value {
         }
         value.push(c)
     }
-    json!({"type":9,"data":{"custom_id":format!("story:{id}"),"title":"Your story • private preview",
+    json!({"type":9,"data":{"custom_id":format!("story:{id}"),"title":"Save a story for public roasts",
     "components":[{"type":18,"label":"Only your own harmless story, no names",
-    "description":"Submit sends text to OpenRouter and provider for drafting. Approval allows public roasts.",
+    "description":"Submit saves this for public roasts and allows processing by OpenRouter and its provider.",
     "component":{"type":4,"style":2,"custom_id":"story","value":value,"min_length":8,"max_length":MAX,"required":true,"placeholder":"I spent three hours choosing a keyboard instead of studying."}}]}})
 }
 pub fn notice(text: &str) -> Value {
     json!({"content":text,"allowed_mentions":{"parse":[]},"components":[{"type":1,"components":[button("list","My anecdotes",2)]}]})
-}
-pub fn preview(text: &str, id: &str, local: bool) -> Value {
-    let source = if local {
-        "AI unavailable. Review this local draft."
-    } else {
-        "Review your draft."
-    };
-    json!({"content":format!("{source} Approval saves this in private Vercel storage accessible to project admins. OpenRouter and its provider may process it. Public roasts anywhere in this server may quote it verbatim. Remove names and private details. Delete later with /anecdotes."),
-    "embeds":[{"description":text}],"allowed_mentions":{"parse":[]},
-    "components":[{"type":1,"components":[button(&format!("save:{id}"),"Approve & save",3),button(&format!("revise:{id}"),"Edit draft",2),button("cancel","Discard",2)]}]})
 }
 pub fn list(state: &Value, key: &str) -> Value {
     let mut rows = Vec::new();
@@ -81,18 +71,67 @@ pub fn list(state: &Value, key: &str) -> Value {
     if fields.len() < LIMIT {
         rows.push(json!({"type":1,"components":[button("new","Add a story",1)]}));
     }
-    let mut result = json!({"content":format!("**My anecdotes** • {}/5 saved. These can appear in public roasts. Deleting a story stops future use. Past Discord replies remain.",fields.len()),"components":rows,"allowed_mentions":{"parse":[]}});
+    let mut result = json!({"components":rows,"allowed_mentions":{"parse":[]}});
     if !fields.is_empty() {
         result["embeds"] = json!([{"fields":fields}])
     }
+    let mut links = Vec::new();
+    let guild = std::env::var("DISCORD_GUILD_ID").unwrap_or_default();
+    if let Some(items) = state["mentions"][key].as_array() {
+        for pair in items {
+            let (Some(channel), Some(id)) = (pair[0].as_str(), pair[1].as_str()) else {
+                continue;
+            };
+            if id.parse::<u64>().unwrap_or_default() <= crate::mentions::minimum() {
+                continue;
+            }
+            let n = links.len() + 1;
+            links.push(format!(
+                "[Auto {n}](https://discord.com/channels/{guild}/{channel}/{id})"
+            ));
+            let row = (n - 1).min(result["components"].as_array().unwrap().len() - 1);
+            result["components"][row]["components"]
+                .as_array_mut()
+                .unwrap()
+                .push(button(
+                    &format!("remove:{id}"),
+                    &format!("Remove auto {n}"),
+                    4,
+                ));
+        }
+    }
+    result["content"]=json!(format!("**My anecdotes** • {} manual · {} automatic\nManual entries work server-wide. Automatic entries use recent messages in their original channel for up to 48 hours. Selected text may go to OpenRouter. Removing an entry stops future use.\n{}",fields.len(),links.len(),links.join(" · ")));
     result
 }
 pub enum Action {
     List,
     Save { previous: String, text: String },
     Delete(String),
+    Remove(String),
 }
 fn update(state: &mut Value, key: &str, action: &Action) -> Result<(), &'static str> {
+    if let Action::Remove(id) = action {
+        let Some(rows) = state["mentions"][key].as_array_mut() else {
+            return Err("This entry has expired.");
+        };
+        let Some(pos) = rows.iter().position(|v| v[1] == *id) else {
+            return Err("This entry has expired.");
+        };
+        rows.remove(pos);
+        let removed = &mut state["removed"][key];
+        if !removed.is_array() {
+            *removed = json!([])
+        }
+        let ids = removed.as_array_mut().unwrap();
+        ids.retain(|v| {
+            v.as_str()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or_default()
+                > crate::mentions::minimum()
+        });
+        ids.push(json!(id));
+        return Ok(());
+    }
     let items = &mut state["stories"][key];
     if items.is_null() {
         *items = json!([])
@@ -100,7 +139,7 @@ fn update(state: &mut Value, key: &str, action: &Action) -> Result<(), &'static 
     let items = items.as_array_mut().ok_or("Invalid storage format.")?;
     let stale = "That story has already changed. Reopen My anecdotes.";
     match action {
-        Action::List => (),
+        Action::List | Action::Remove(_) => (),
         Action::Delete(id) => {
             let index = items.iter().position(|s| s["id"] == *id).ok_or(stale)?;
             items.remove(index);
@@ -142,7 +181,7 @@ pub async fn manage(http: &Client, user: &str, action: Action) -> Option<Value> 
         }
         if store.write(http, &state, tag).await? {
             let mut result = list(&state, &key);
-            let verb = if matches!(action, Action::Delete(_)) {
+            let verb = if matches!(action, Action::Delete(_) | Action::Remove(_)) {
                 "Deleted."
             } else {
                 "Saved."
@@ -157,6 +196,15 @@ pub async fn manage(http: &Client, user: &str, action: Action) -> Option<Value> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn automatic_entries_can_be_removed_by_owner() {
+        let mut s = json!({"mentions":{"a":[["1","9000000000000000000"]]}});
+        let action = Action::Remove("9000000000000000000".into());
+        assert!(update(&mut s, "b", &action).is_err());
+        update(&mut s, "a", &action).unwrap();
+        assert_eq!(s["mentions"]["a"], json!([]));
+        assert_eq!(s["removed"]["a"], json!(["9000000000000000000"]));
+    }
     #[test]
     fn scope_and_versions() {
         let mut s = json!({});

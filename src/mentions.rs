@@ -5,12 +5,15 @@ use serde_json::{json, Value};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const AGE: u64 = 48 * 3600 * 1000;
-fn minimum() -> u64 {
+pub(crate) fn minimum() -> u64 {
+    since(AGE)
+}
+fn since(age: u64) -> u64 {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
-    now.saturating_sub(1420070400000 + AGE) << 22
+    now.saturating_sub(1420070400000 + age) << 22
 }
 fn snowflake(v: &Value) -> Option<&str> {
     v.as_str()
@@ -37,6 +40,38 @@ fn candidate(m: &Value) -> Option<String> {
         .split(|c: char| !c.is_alphabetic() && c != '\'')
         .filter(|s| !s.is_empty())
         .collect();
+    // Skip obvious private disclosures before indexing and again at retrieval.
+    if words.iter().any(|w| {
+        matches!(
+            *w,
+            "address"
+                | "password"
+                | "token"
+                | "secret"
+                | "phone"
+                | "email"
+                | "bank"
+                | "credit"
+                | "diagnosis"
+                | "medication"
+                | "hospital"
+                | "suicide"
+                | "abuse"
+                | "therapy"
+                | "trauma"
+                | "private"
+                | "confidential"
+                | "ssn"
+                | "prescription"
+                | "salary"
+                | "debt"
+                | "cancer"
+        )
+    }) || lower.contains("don't roast")
+        || lower.contains("do not roast")
+    {
+        return None;
+    }
     let first = words.iter().any(|s| {
         matches!(
             *s,
@@ -68,13 +103,25 @@ async fn fetch(req: reqwest::RequestBuilder) -> Result<Value, String> {
     }
     Ok(body)
 }
-async fn search(http: &Client, author: Option<&str>) -> Result<Vec<Value>, String> {
+async fn search(
+    http: &Client,
+    author: Option<&str>,
+    incremental: bool,
+) -> Result<Vec<Value>, String> {
     let guild = std::env::var("DISCORD_GUILD_ID").map_err(|_| "missing guild".to_string())?;
-    let min = minimum();
+    let min = if incremental {
+        since(120_000)
+    } else {
+        minimum()
+    };
     let mut hits = Vec::new();
     let mut max = None;
     // Keep the daily scan bounded. On-demand searches filter by author at Discord.
-    for _ in 0..if author.is_some() { 4 } else { 40 } {
+    for _ in 0..if author.is_some() || incremental {
+        4
+    } else {
+        40
+    } {
         let mut req = request(http, &format!("guilds/{guild}/messages/search"))?.query(&[
             ("author_type", "user"),
             ("min_id", &min.to_string()),
@@ -127,8 +174,29 @@ async fn search(http: &Client, author: Option<&str>) -> Result<Vec<Value>, Strin
     }
     Ok(hits)
 }
-pub async fn refresh(http: &Client) -> Result<(), String> {
-    let hits = match search(http, None).await {
+fn merge(index: &mut Value, recent: &Value, cutoff: u64) {
+    if !index.is_object() {
+        *index = json!({})
+    }
+    for (key, items) in recent.as_object().unwrap() {
+        let mut refs = items.as_array().unwrap().clone();
+        if let Some(old) = index[key].as_array() {
+            refs.extend(old.iter().cloned())
+        }
+        let id = |v: &Value| {
+            v[1].as_str()
+                .and_then(|n| n.parse::<u64>().ok())
+                .unwrap_or_default()
+        };
+        refs.retain(|v| id(v) > cutoff);
+        refs.sort_by_key(|v| std::cmp::Reverse(id(v)));
+        refs.dedup_by_key(|v| id(v));
+        refs.truncate(3);
+        index[key] = Value::Array(refs);
+    }
+}
+pub async fn refresh(http: &Client, incremental: bool) -> Result<(), String> {
+    let hits = match search(http, None, incremental).await {
         Err(err) if err == "Discord 403/50001" => {
             let guild = std::env::var("DISCORD_GUILD_ID").map_err(|_| "missing guild")?;
             let app = fetch(request(http, "oauth2/applications/@me")?).await?;
@@ -151,6 +219,9 @@ pub async fn refresh(http: &Client) -> Result<(), String> {
         }
         other => other?,
     };
+    if incremental && hits.is_empty() {
+        return Ok(());
+    }
     let store = Store::new().ok_or("storage")?;
     let mut index = json!({});
     for hit in hits {
@@ -168,69 +239,52 @@ pub async fn refresh(http: &Client) -> Result<(), String> {
     }
     for _ in 0..3 {
         let (mut state, tag) = store.read(http).await.ok_or("read")?;
-        if state["mentions"] == index {
+        let mut next = index.clone();
+        if incremental {
+            next = state["mentions"].clone();
+            merge(&mut next, &index, minimum());
+        }
+        filter_removed(&mut next, &state["removed"], minimum());
+        if state["mentions"] == next {
             return Ok(());
         }
-        state["mentions"] = index.clone();
+        state["mentions"] = next;
         if store.write(http, &state, tag).await.ok_or("write")? {
             return Ok(());
         }
     }
     Err("busy".into())
 }
-pub async fn suggest(http: &Client, user: &str, menu: &mut Value) {
-    let Some(rows) = menu["components"].as_array_mut() else {
-        return;
-    };
-    let Some(buttons) = rows.last_mut().and_then(|r| r["components"].as_array_mut()) else {
-        return;
-    };
-    if buttons
-        .first()
-        .is_none_or(|b| b["custom_id"] != "story:new")
-    {
-        return;
-    }
-    let mut items = Vec::new();
-    let mut unavailable = false;
-    match search(http, Some(user)).await {
-        Ok(hits) => {
-            for h in hits {
-                items.push(json!([h[1], h[2]]))
-            }
-        }
-        Err(err) => {
-            unavailable = true;
-            eprintln!("Mention lookup: {err}");
-            if let Some(store) = Store::new() {
-                if let Some((state, _)) = store.read(http).await {
-                    if let Some(saved) = state["mentions"][store.key("user", user)].as_array() {
-                        items = saved.clone()
-                    }
-                }
-            }
-        }
-    }
-    for pair in items.iter().take(3) {
-        let (Some(channel), Some(id)) = (snowflake(&pair[0]), snowflake(&pair[1])) else {
-            continue;
-        };
-        if id.parse::<u64>().unwrap_or_default() <= minimum() {
-            continue;
-        }
-        buttons.push(json!({"type":2,"style":1,"label":format!("Review story {}",buttons.len()),"custom_id":format!("mention:{channel}:{id}")}));
-    }
-    if buttons.len() > 1 {
-        menu["content"]=json!(format!("{}\nI found possible stories in your recent messages. Review privately, newest first. Nothing is saved as a story without approval.",menu["content"].as_str().unwrap_or_default()));
-    } else if unavailable {
-        menu["content"] = json!(format!(
-            "{}\nStory search is unavailable. Use Apps → Remember this on your own message.",
-            menu["content"].as_str().unwrap_or_default()
-        ));
+fn filter_removed(index: &mut Value, removed: &Value, cutoff: u64) {
+    if let Some(map) = index.as_object_mut() {
+        map.retain(|key, items| {
+            let Some(rows) = items.as_array_mut() else {
+                return false;
+            };
+            rows.retain(|v| {
+                v[1].as_str()
+                    .and_then(|n| n.parse::<u64>().ok())
+                    .is_some_and(|n| n > cutoff)
+                    && !removed[key]
+                        .as_array()
+                        .is_some_and(|ids| ids.contains(&v[1]))
+            });
+            !rows.is_empty()
+        });
     }
 }
-pub async fn review(http: &Client, user: &str, reference: &str) -> Option<Value> {
-    let (channel, id) = reference.split_once(':')?;
+pub fn select(state: &Value, key: &str, channel: &str) -> Option<String> {
+    use rand::seq::IteratorRandom;
+    state["mentions"][key]
+        .as_array()?
+        .iter()
+        .filter(|v| v[0] == channel)
+        .filter_map(|v| snowflake(&v[1]))
+        .filter(|id| id.parse::<u64>().unwrap_or_default() > minimum())
+        .choose(&mut rand::rng())
+        .map(str::to_string)
+}
+pub async fn source(http: &Client, user: &str, channel: &str, id: &str) -> Option<String> {
     if !channel.bytes().all(|c| c.is_ascii_digit()) || id.parse::<u64>().ok()? <= minimum() {
         return None;
     }
@@ -240,12 +294,34 @@ pub async fn review(http: &Client, user: &str, reference: &str) -> Option<Value>
     if m["id"] != id || m["channel_id"] != channel || m["author"]["id"] != user {
         return None;
     }
-    Some(stories::preview(&candidate(&m)?, "new", false))
+    candidate(&m)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn removed_stories_stay_out_and_channels_are_isolated() {
+        let id = "9000000000000000000";
+        let mut index = json!({"a":[["c",id]],"b":[["d",id]]});
+        filter_removed(&mut index, &json!({"a":[id]}), 0);
+        let s = json!({"mentions":index});
+        assert!(select(&s, "a", "c").is_none());
+        assert!(select(&s, "b", "c").is_none());
+        assert_eq!(select(&s, "b", "d").as_deref(), Some(id));
+    }
+    #[test]
+    fn ticks_merge_per_author_without_duplicate_or_stale_entries() {
+        let mut index = json!({"a":[["c","8"],["c","7"],["c","6"]],"b":[["d","9"]]});
+        let recent = json!({"a":[["c","10"],["c","8"],["c","4"]]});
+        for _ in 0..2 {
+            merge(&mut index, &recent, 5)
+        }
+        assert_eq!(
+            index,
+            json!({"a":[["c","10"],["c","8"],["c","7"]],"b":[["d","9"]]})
+        );
+    }
     #[test]
     fn personal_stories_with_or_without_mentions() {
         let mut m = json!({"type":0,"content":"I left my keys at home"});
@@ -256,6 +332,8 @@ mod tests {
         assert!(candidate(&m).is_none());
         for line in [
             "how are you",
+            "I told you my password yesterday",
+            "I went to the hospital",
             "I need some help?",
             "my friend <@123> left",
             "I left my keys at https://example.com",

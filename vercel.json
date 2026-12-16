@@ -1,6 +1,8 @@
 {
-  "crons": [{"path": "/api/interactions?mentions=1", "schedule": "0 15 * * *"}],
+  "crons": [{"path": "/api/schedule", "schedule": "0 15 * * *"}],
   "functions": {
+    "api/schedule.js":{"maxDuration":120},
+    "api/tick.js":{"maxDuration":60,"experimentalTriggers":[{"type":"queue/v2beta","topic":"story-refresh"}]},
     "api/interactions.rs": { "maxDuration": 60 }
   }
 }

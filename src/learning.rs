@@ -204,7 +204,7 @@ pub async fn save(http: &Client, id: &str, change: Change) -> Option<&'static st
     }
     None
 }
-pub async fn pick(http: &Client, target: &str) -> (usize, usize, Option<String>) {
+pub async fn pick(http: &Client, target: &str, channel: &str) -> (usize, usize, Option<String>) {
     let state = async {
         let store = Store::new()?;
         let (state, _) = store.read(http).await?;
@@ -212,6 +212,11 @@ pub async fn pick(http: &Client, target: &str) -> (usize, usize, Option<String>)
     }
     .await
     .unwrap_or_default();
+    let automatic = if let Some(id) = crate::mentions::select(&state.0, &state.1, channel) {
+        crate::mentions::source(http, target, channel, &id).await
+    } else {
+        None
+    };
     let choices = state.0["choices"][&state.1].as_array();
     let mut rng = rand::rng();
     let topic = choices
@@ -227,7 +232,7 @@ pub async fn pick(http: &Client, target: &str) -> (usize, usize, Option<String>)
         .and_then(|items| items.choose(&mut rng))
         .and_then(|item| item["text"].as_str())
         .and_then(crate::stories::clean);
-    (topic, style, story)
+    (topic, style, automatic.or(story))
 }
 
 #[cfg(test)]
@@ -262,8 +267,11 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(result["embeds"][0]["fields"][0]["value"], sample);
-        assert_eq!(pick(&http, "test").await.2.as_deref(), Some(sample));
-        assert_eq!(pick(&http, "other").await.2, None);
+        assert_eq!(
+            pick(&http, "test", "channel").await.2.as_deref(),
+            Some(sample)
+        );
+        assert_eq!(pick(&http, "other", "channel").await.2, None);
         let (state, _) = store.read(&http).await.unwrap();
         let id = state["stories"][store.key("user", "test")][0]["id"]
             .as_str()
@@ -271,7 +279,7 @@ mod tests {
         manage(&http, "test", Action::Delete(id.to_owned()))
             .await
             .unwrap();
-        assert_eq!(pick(&http, "test").await.2, None);
+        assert_eq!(pick(&http, "test", "channel").await.2, None);
         let (state, tag) = store.read(&http).await.unwrap();
         assert!(!state.to_string().contains(sample));
         assert_eq!(store.write(&http, &json!({}), tag).await, Some(true));
