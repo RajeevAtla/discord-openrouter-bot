@@ -131,7 +131,7 @@ async fn handler(req: Request, state: AppState) -> Reply {
             let (user, token, reference) =
                 (user.to_owned(), token.to_owned(), reference.to_owned());
             state.wait_until(async move{
-                let result=mentions::review(&HTTP,&user,&reference).await.unwrap_or_else(||stories::notice("That mention is no longer available. Try Remember this on your own message."));
+                let result=mentions::review(&HTTP,&user,&reference).await.unwrap_or_else(||stories::notice("That message is no longer available. Try Remember this on your own message."));
                 edit(&token,result).await;
             });
             return response(200, json!({"type":5,"data":{"flags":64}}));

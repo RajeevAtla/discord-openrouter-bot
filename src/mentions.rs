@@ -1,4 +1,4 @@
-//! Only explicitly addressed messages qualify. Never persist the message body.
+//! Detect first-person stories in the configured server. Never persist the message body.
 use crate::{learning::Store, stories, APP};
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -28,9 +28,6 @@ fn candidate(m: &Value) -> Option<String> {
     let raw = m["content"].as_str()?;
     let mention = format!("<@{APP}>");
     let legacy = format!("<@!{APP}>");
-    if !raw.contains(&mention) && !raw.contains(&legacy) {
-        return None;
-    }
     let input = raw.replace(&mention, " ").replace(&legacy, " ");
     let text = stories::clean(
         input.trim_matches(|c: char| c.is_whitespace() || matches!(c, ',' | ':' | '-')),
@@ -76,9 +73,10 @@ async fn search(http: &Client, author: Option<&str>) -> Result<Vec<Value>, Strin
     let min = minimum();
     let mut hits = Vec::new();
     let mut max = None;
-    for _ in 0..4 {
+    // Keep the daily scan bounded. On-demand searches filter by author at Discord.
+    for _ in 0..if author.is_some() { 4 } else { 40 } {
         let mut req = request(http, &format!("guilds/{guild}/messages/search"))?.query(&[
-            ("mentions", APP),
+            ("author_type", "user"),
             ("min_id", &min.to_string()),
             ("limit", "25"),
             ("sort_by", "timestamp"),
@@ -90,11 +88,15 @@ async fn search(http: &Client, author: Option<&str>) -> Result<Vec<Value>, Strin
         if let Some(n) = max {
             req = req.query(&[("max_id", n)])
         }
-        let data = fetch(req).await?;
+        let data = match fetch(req).await {
+            Ok(page) => page,
+            Err(e) if max.is_some() && e.starts_with("Discord 429/") => break,
+            Err(e) => return Err(e),
+        };
         let groups = data["messages"].as_array().ok_or("invalid results")?;
         let mut oldest = u64::MAX;
         for m in groups.iter().filter_map(Value::as_array).flatten() {
-            if m["hit"] == false {
+            if m["hit"] == false || m.get("guild_id").is_some_and(|g| g != &guild) {
                 continue;
             }
             let (Some(id), Some(channel), Some(user)) = (
@@ -105,7 +107,8 @@ async fn search(http: &Client, author: Option<&str>) -> Result<Vec<Value>, Strin
                 continue;
             };
             let Ok(n) = id.parse::<u64>() else { continue };
-            if n <= min || author.is_some_and(|a| a != user) {
+            if n <= min || max.is_some_and(|upper| n >= upper) || author.is_some_and(|a| a != user)
+            {
                 continue;
             }
             oldest = oldest.min(n);
@@ -113,7 +116,8 @@ async fn search(http: &Client, author: Option<&str>) -> Result<Vec<Value>, Strin
                 hits.push(json!([user, channel, id]))
             }
         }
-        if oldest == u64::MAX
+        if (author.is_some() && hits.len() >= 3)
+            || oldest == u64::MAX
             || max == Some(oldest)
             || data["total_results"].as_u64().unwrap_or_default() <= groups.len() as u64
         {
@@ -214,13 +218,13 @@ pub async fn suggest(http: &Client, user: &str, menu: &mut Value) {
         if id.parse::<u64>().unwrap_or_default() <= minimum() {
             continue;
         }
-        buttons.push(json!({"type":2,"style":1,"label":format!("Review mention {}",buttons.len()),"custom_id":format!("mention:{channel}:{id}")}));
+        buttons.push(json!({"type":2,"style":1,"label":format!("Review story {}",buttons.len()),"custom_id":format!("mention:{channel}:{id}")}));
     }
     if buttons.len() > 1 {
-        menu["content"]=json!(format!("{}\nI found recent @mentions from you. Review privately, newest first. Nothing is saved as a story without approval.",menu["content"].as_str().unwrap_or_default()));
+        menu["content"]=json!(format!("{}\nI found possible stories in your recent messages. Review privately, newest first. Nothing is saved as a story without approval.",menu["content"].as_str().unwrap_or_default()));
     } else if unavailable {
         menu["content"] = json!(format!(
-            "{}\nMention search is unavailable. Use Apps → Remember this on your own message.",
+            "{}\nStory search is unavailable. Use Apps → Remember this on your own message.",
             menu["content"].as_str().unwrap_or_default()
         ));
     }
@@ -243,9 +247,9 @@ pub async fn review(http: &Client, user: &str, reference: &str) -> Option<Value>
 mod tests {
     use super::*;
     #[test]
-    fn only_explicit_personal_stories() {
+    fn personal_stories_with_or_without_mentions() {
         let mut m = json!({"type":0,"content":"I left my keys at home"});
-        assert!(candidate(&m).is_none());
+        assert_eq!(candidate(&m).as_deref(), Some("I left my keys at home"));
         m["content"] = json!(format!("<@{APP}> I left my keys at home"));
         assert_eq!(candidate(&m).as_deref(), Some("I left my keys at home"));
         m["author"] = json!({"bot":true});

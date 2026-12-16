@@ -2,11 +2,11 @@
 
 ## Live behavior
 
-### Direct mentions
+### Automatic story suggestions
 
-Vercel Cron calls the bearer-protected mention refresh daily at approximately 15:00 UTC. Discord filters server search by bot mention and the last 48 hours. The detector checks up to 100 results for short first-person statements and skips bots, webhooks, forwarded content and questions. No ordinary channel history is fetched. The private Blob index keeps only up to three channel and message ID pairs per hashed author, replaced on each successful run. References older than 48 hours are ignored even during an outage.
+Vercel Cron runs a protected refresh daily at approximately 15:00 UTC. The detector searches up to 1,000 recent user messages from the last 48 hours across readable server channels. It skips bots, webhooks, forwarded content and questions. Search indexing, rate limits and the function timeout can reduce coverage. The private Blob index keeps up to three channel and message ID pairs per hashed author, replaced on each successful run. References older than 48 hours are ignored even during an outage.
 
-Opening /anecdotes with an available story slot also searches for that member's recent mentions. Cached references are a fallback when live search fails. Review fetches the source again, checks authorship and shows a private local preview. Approving a story is separate from mentioning the bot. Discarding the preview does not delete the source, which can still appear until it expires. Remove the mention or delete the original message to stop suggestions.
+Opening /anecdotes with an available story slot searches up to 100 of that member's recent messages. Cached references are a fallback when live search fails. Review fetches the source again, checks authorship and shows a private local preview. Only an approved story can be used for a public roast. Discarding the preview does not delete the source, which can still appear until it expires.
 
 The bot randomly selects an approved story belonging to the person being roasted. Without a story, the bot uses the member's selected fictional situations from **My running jokes**. Without choices, or during a storage outage, it samples the full list of fictional situations. Vercel processes Discord interaction payloads, including a selected message or button context.
 
