@@ -16,7 +16,7 @@ The person mentioned can click **Landed** or **Missed**. The latest rating per r
 
 The Rust function at `/api/interactions` verifies Discord's signature and timestamp before responding. It acknowledges the command immediately and uses Vercel's background task support to edit the original reply. The bot needs no gateway connection.
 
-Generation uses `nvidia/nemotron-3-ultra-550b-a55b:free` with zero price caps. Personal requests set `data_collection: deny`. If generation fails, the bot asks the user to retry. There is no paid fallback.
+Generation uses `nvidia/nemotron-3-ultra-550b-a55b:free` with zero price caps. Requests set `data_collection: allow`, so providers may retain and use submitted text. If generation fails, the bot asks the user to retry. There is no paid fallback.
 
 ## Run checks
 

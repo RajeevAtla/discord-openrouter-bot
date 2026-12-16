@@ -49,7 +49,7 @@ pub fn modal(id: &str, initial: &str) -> Value {
     }
     json!({"type":9,"data":{"custom_id":format!("story:{id}"),"title":"Save a story for public roasts",
     "components":[{"type":18,"label":"Only your own harmless story, no names",
-    "description":"Submit saves this for public roasts and allows processing by OpenRouter and its provider.",
+    "description":"Submit saves this for public roasts. OpenRouter providers may retain and use your text.",
     "component":{"type":4,"style":2,"custom_id":"story","value":value,"min_length":8,"max_length":MAX,"required":true,"placeholder":"I spent three hours choosing a keyboard instead of studying."}}]}})
 }
 pub fn notice(text: &str) -> Value {
@@ -100,7 +100,7 @@ pub fn list(state: &Value, key: &str) -> Value {
                 ));
         }
     }
-    result["content"]=json!(format!("**My anecdotes** • {} manual · {} automatic\nManual entries work server-wide. Automatic entries use recent messages in their original channel for up to 48 hours. Selected text may go to OpenRouter. Removing an entry stops future use.\n{}",fields.len(),links.len(),links.join(" · ")));
+    result["content"]=json!(format!("**My anecdotes** • {} manual · {} automatic\nManual entries work server-wide. Automatic entries use recent messages in their original channel for up to 48 hours. OpenRouter providers may retain and use selected text. Removing an entry stops future use by the bot.\n{}",fields.len(),links.len(),links.join(" · ")));
     result
 }
 pub enum Action {

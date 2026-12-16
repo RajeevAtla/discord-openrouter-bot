@@ -12,7 +12,7 @@ Vercel Blob stores up to three channel and message ID pairs per hashed author. T
 
 Manual entries store text, a random revision ID and update time. Submit saves immediately. They remain until edited or deleted and can appear across the server. Removing an entry cannot retract past replies or cancel generation in progress. Admins with private store access can read saved information. Changing the Blob token changes the hashes, so clean up old data when rotating it.
 
-The selected anecdote goes to OpenRouter with `data_collection: deny`. The bot does not require zero retention. Account and provider policies still apply. No paid fallback is allowed. No background model calls run during indexing. Discord mentions are added locally with notifications disabled.
+The selected anecdote goes to OpenRouter with `data_collection: allow` and no `zdr` flag. Providers may retain and use the text under their own policies. Account settings still apply. No paid fallback is allowed. No background model calls run during indexing. Discord mentions are added locally with notifications disabled.
 
 ## Feedback
 
