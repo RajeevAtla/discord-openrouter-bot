@@ -1,4 +1,5 @@
 {
+  "crons": [{"path": "/api/interactions?mentions=1", "schedule": "0 15 * * *"}],
   "functions": {
     "api/interactions.rs": { "maxDuration": 60 }
   }

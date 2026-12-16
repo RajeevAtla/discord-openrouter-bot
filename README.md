@@ -1,6 +1,12 @@
 # Discord roast bot
 
-Run `/roast user:@friend` in the configured server for a public one-liner. The bot adds the Discord mention locally with notifications disabled. It never scans channel history.
+Run `/roast user:@friend` in the configured server for a public one-liner. The bot adds the Discord mention locally with notifications disabled.
+
+### Detect a story from a mention
+
+Mention the bot directly in any readable channel, for example “@Bot I drove to the gym and forgot my shoes.” Open `/anecdotes` and select **Review mention**. The bot checks again when you open the menu. Discord search indexing can take time. If you have five saved stories, delete one to make room.
+
+Only short first-person statements mentioning the bot qualify. The private suggestion comes from the message itself. You can edit, discard or approve it. Detection never sends unapproved mention text to an AI provider. The scheduled check runs once daily on Vercel, without a Gateway listener or a public reply. Enable Message Content Intent under Developer Portal → Bot for server search.
 
 ### Tell your own story
 
@@ -31,9 +37,9 @@ cargo test --locked --all-targets
 ## Deploy
 
 1. For a new Discord application, replace the application ID in `src/lib.rs` and public verification key in `api/interactions.rs`. Both are public values.
-2. Link the project with `vercel link`. Set OPENROUTER_API_KEY and DISCORD_GUILD_ID in production. Connect a private Vercel Blob store with BLOB_READ_WRITE_TOKEN. Missing guild configuration blocks all invocations. Keep credentials out of source control.
+2. Link the project with `vercel link`. Set OPENROUTER_API_KEY, DISCORD_GUILD_ID, DISCORD_BOT_TOKEN and a randomly generated CRON_SECRET in production. Connect a private Vercel Blob store with BLOB_READ_WRITE_TOKEN. Missing guild configuration blocks all invocations. Keep credentials out of source control. Grant View Channel and Read Message History for mention detection.
 3. Run `vercel deploy --prod`. Save the production URL ending in `/api/interactions` as the Discord Interactions Endpoint URL. An unsigned POST should receive HTTP 401.
-4. Register the global roast command and the two server-only anecdote commands with `pwsh -File register.ps1` or supply DISCORD_BOT_TOKEN and DISCORD_GUILD_ID locally to `cargo run --locked --bin register`. The deployed function does not need a bot token.
+4. Register the global roast command and the two server-only anecdote commands with `pwsh -File register.ps1` or supply DISCORD_BOT_TOKEN and DISCORD_GUILD_ID locally to `cargo run --locked --bin register`.
 5. Install with the applications.commands scope and run /roast in a test channel. Check that Discord displays a single public reply. Prompt and code changes need a redeploy only.
 
 ## Writing and privacy

@@ -2,6 +2,12 @@
 
 ## Live behavior
 
+### Direct mentions
+
+Vercel Cron calls the bearer-protected mention refresh daily at approximately 15:00 UTC. Discord filters server search by bot mention and the last 48 hours. The detector checks up to 100 results for short first-person statements and skips bots, webhooks, forwarded content and questions. No ordinary channel history is fetched. The private Blob index keeps only up to three channel and message ID pairs per hashed author, replaced on each successful run. References older than 48 hours are ignored even during an outage.
+
+Opening /anecdotes with an available story slot also searches for that member's recent mentions. Cached references are a fallback when live search fails. Review fetches the source again, checks authorship and shows a private local preview. Approving a story is separate from mentioning the bot. Discarding the preview does not delete the source, which can still appear until it expires. Remove the mention or delete the original message to stop suggestions.
+
 The bot randomly selects an approved story belonging to the person being roasted. Without a story, the bot uses the member's selected fictional situations from **My running jokes**. Without choices, or during a storage outage, it samples the full list of fictional situations. Vercel processes Discord interaction payloads, including a selected message or button context.
 
 The target rates a roast with **Landed** or **Missed**. The bot selects between a revealing detail, comic timing and a double standard. Each style starts with one virtual hit and one virtual miss. Its sampling weight is the square of its smoothed hit rate plus 0.04. The floor keeps every style in rotation. Only the most recent 60 rated roasts count. A new rating for the same roast replaces the previous one. This changes prompt selection without training a model.
@@ -24,7 +30,7 @@ The [Discord Developer Policy, rules 16, 20 and 21](https://discord.com/develope
 | Read recent channel history | One REST request per page of up to 100 messages | A busy channel may yield no relevant posts and expose unrelated conversations. Guild search can return HTTP 202 while indexing. |
 | Store per-user vectors | Ingest and embed messages ahead of time, then embed the query and search at request time | Retrieval can be quick, but needs ongoing updates, access checks and deletion across source records, vectors and backups. A generic roast request also gives semantic search little to match. |
 
-**Permissions.** The recommended interaction flow needs neither channel history access nor the privileged message content intent. For ordinary guild text channels, [Discord’s history endpoint](https://docs.discord.com/developers/resources/message#get-channel-messages) requires `VIEW_CHANNEL` and returns no history without `READ_MESSAGE_HISTORY`. Reading ordinary users’ message bodies generally also requires enabling `MESSAGE_CONTENT` in the Developer Portal and obtaining approval for verified apps. HTTP access is subject to intent restrictions too. A [message context command](https://docs.discord.com/developers/events/gateway#message-content-intent) can receive the selected message under an exception, but selecting someone else’s post does not authorize sharing it externally.
+**Permissions.** Manual submissions work without privileged message access. [Discord server search](https://docs.discord.com/developers/resources/message#search-guild-messages) requires Read Message History and is subject to Message Content Intent restrictions. Only channels visible to the bot are eligible.
 
 **Latency.** [Discord requires an initial response within three seconds](https://docs.discord.com/developers/interactions/receiving-and-responding#followup-messages). Open the modal as the target’s button response, then defer the separate modal submission immediately before calling the model. Interaction tokens last 15 minutes. Set a shorter model timeout within the Vercel function limit. Measure acknowledgement and generation times separately at the median and 95th percentile. These are architectural estimates, not measured timings.
 

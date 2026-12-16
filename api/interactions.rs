@@ -2,6 +2,7 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use http_body_util::{BodyExt, Limited};
 use reqwest::Client;
 use roast::learning;
+use roast::mentions;
 use roast::stories::{self, Action};
 use roast::APP;
 use serde_json::{json, Value};
@@ -46,6 +47,26 @@ fn response(status: u16, data: Value) -> Reply {
 }
 
 async fn handler(req: Request, state: AppState) -> Reply {
+    if req.method() == "GET" && req.uri().query() == Some("mentions=1") {
+        let Ok(secret) = std::env::var("CRON_SECRET") else {
+            return response(401, Value::Null);
+        };
+        if secret.is_empty()
+            || req
+                .headers()
+                .get("authorization")
+                .is_none_or(|v| v.as_bytes() != format!("Bearer {}", secret.trim()).as_bytes())
+        {
+            return response(401, Value::Null);
+        }
+        return match mentions::refresh(&HTTP).await {
+            Ok(()) => response(200, json!({"ok":true})),
+            Err(reason) => {
+                eprintln!("Mention refresh failed: {reason}");
+                response(502, json!({"error":reason}))
+            }
+        };
+    }
     if req.method() != "POST" {
         return response(405, Value::Null);
     }
@@ -97,6 +118,24 @@ async fn handler(req: Request, state: AppState) -> Reply {
         }
     }
     if event["type"] == 3 {
+        if let Some(reference) = event["data"]["custom_id"]
+            .as_str()
+            .and_then(|s| s.strip_prefix("mention:"))
+        {
+            let (Some(user), Some(token)) = (
+                event["member"]["user"]["id"].as_str(),
+                event["token"].as_str(),
+            ) else {
+                return response(400, Value::Null);
+            };
+            let (user, token, reference) =
+                (user.to_owned(), token.to_owned(), reference.to_owned());
+            state.wait_until(async move{
+                let result=mentions::review(&HTTP,&user,&reference).await.unwrap_or_else(||stories::notice("That mention is no longer available. Try Remember this on your own message."));
+                edit(&token,result).await;
+            });
+            return response(200, json!({"type":5,"data":{"flags":64}}));
+        }
         return component(&event, state);
     }
     dispatch(event, state, finish)
@@ -189,6 +228,13 @@ fn story_action(e: &Value, state: AppState, action: &str) -> Reply {
             .unwrap_or_else(|| {
                 stories::notice("Storage unavailable. Please reopen My anecdotes and try again.")
             });
+        if !replace {
+            let _ = tokio::time::timeout(
+                Duration::from_secs(9),
+                mentions::suggest(&HTTP, &user, &mut result),
+            )
+            .await;
+        }
         if result["embeds"].is_null() {
             result["embeds"] = json!([])
         }
