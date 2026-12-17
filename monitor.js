@@ -37,16 +37,28 @@ export async function replenish(mode){
     await save({until:end,seeded:Date.now(),reconciled:current.reconciled||0})
   }
   if(mode==='daily'||repair||!current.reconciled||now-current.reconciled>72000000){
-    const deadline=now+75000
-    let complete=false
-    for(let i=0;i<14 && Date.now()<deadline;i++){
-      if(i)await new Promise(resolve=>setTimeout(resolve,5000))
-      try{
-        if(!(await refresh('mentions=1')).more){complete=true;break}
-      }catch{console.warn('Reconciliation batch deferred')}
-    }
-    if(!complete)throw new Error('Reconciliation pending, cursor preserved')
-    await save({until:Math.max(end,current.until||0),seeded:times.length?now:current.seeded,reconciled:Date.now()})
+    await reconcile(now,0)
   }
   return {scheduled,expected:times.length,until:Math.max(end,current.until||0)}
+}
+
+// Keep scans independent of the cron request lifetime. The Rust index and
+// cursor commit together, so a redelivery can safely advance the scan.
+export async function reconcile(started,step){
+  const record=await checkpoint()
+  if(record.reconciled>=started)return
+  if(Date.now()-started>3600000||step>=100){
+    console.error('Reconciliation budget exhausted, watchdog will resume')
+    return
+  }
+  const result=await refresh('mentions=1')
+  if(!result.more){
+    await save({...await checkpoint(),reconciled:Date.now()})
+    return
+  }
+  const [sent]=await sendBatch('story-refresh',[{
+    payload:{started,step:step+1},idempotencyKey:'scan-'+started+'-'+(step+1),
+    delaySeconds:10,retentionSeconds:3600
+  }])
+  if(!sent||sent.status==='failed')throw new Error('Failed to queue next scan batch')
 }
