@@ -40,45 +40,70 @@ fn candidate(m: &Value) -> Option<String> {
         .split(|c: char| !c.is_alphabetic() && c != '\'')
         .filter(|s| !s.is_empty())
         .collect();
-    // Skip obvious private disclosures before indexing and again at retrieval.
-    if words.iter().any(|w| {
-        matches!(
-            *w,
-            "address"
-                | "password"
-                | "token"
-                | "secret"
-                | "phone"
-                | "email"
-                | "bank"
-                | "credit"
-                | "diagnosis"
-                | "medication"
-                | "hospital"
-                | "suicide"
-                | "abuse"
-                | "therapy"
-                | "trauma"
-                | "private"
-                | "confidential"
-                | "ssn"
-                | "prescription"
-                | "salary"
-                | "debt"
-                | "cancer"
-        )
-    }) || lower.contains("don't roast")
-        || lower.contains("do not roast")
-    {
-        return None;
-    }
     let first = words.iter().any(|s| {
         matches!(
             *s,
             "i" | "my" | "i'm" | "i've" | "i’d" | "i'd" | "i’ll" | "i'll"
         )
     });
-    (first && words.len() >= 4 && !text.ends_with('?')).then_some(text)
+    (first && score(&text) >= 3 && !text.ends_with('?')).then_some(text)
+}
+fn score(text: &str) -> usize {
+    let lower = text.to_lowercase();
+    let words = lower.split_whitespace().collect::<Vec<_>>();
+    let contrast = words.iter().any(|w| {
+        matches!(
+            *w,
+            "but"
+                | "instead"
+                | "then"
+                | "because"
+                | "still"
+                | "yet"
+                | "before"
+                | "after"
+                | "again"
+                | "only"
+        )
+    });
+    let event = words.iter().any(|w| {
+        w.ends_with("ed")
+            || matches!(
+                *w,
+                "forgot"
+                    | "left"
+                    | "lost"
+                    | "spent"
+                    | "broke"
+                    | "bought"
+                    | "went"
+                    | "drove"
+                    | "took"
+                    | "made"
+                    | "ate"
+                    | "sent"
+                    | "missed"
+                    | "slept"
+                    | "wrote"
+                    | "won"
+                    | "got"
+                    | "said"
+                    | "tried"
+                    | "ran"
+            )
+    });
+    let detail = words.iter().any(|w| {
+        w.chars().any(|c| c.is_ascii_digit())
+            || matches!(
+                *w,
+                "hours" | "minutes" | "seconds" | "twice" | "three" | "yesterday"
+            )
+    });
+    usize::from(words.len() >= 5)
+        + usize::from(words.len() >= 10)
+        + 2 * usize::from(event)
+        + 2 * usize::from(contrast)
+        + usize::from(detail)
 }
 fn request(http: &Client, path: &str) -> Result<reqwest::RequestBuilder, String> {
     let token = std::env::var("DISCORD_BOT_TOKEN").map_err(|_| "missing token".to_string())?;
@@ -92,22 +117,46 @@ fn request(http: &Client, path: &str) -> Result<reqwest::RequestBuilder, String>
         .timeout(Duration::from_secs(6)))
 }
 async fn fetch(req: reqwest::RequestBuilder) -> Result<Value, String> {
-    let r = req.send().await.map_err(|_| "network".to_string())?;
-    let status = r.status().as_u16();
-    let body = r.json::<Value>().await.unwrap_or(Value::Null);
-    if status != 200 {
-        return Err(format!(
-            "Discord {status}/{}",
-            body["code"].as_u64().unwrap_or_default()
-        ));
+    for attempt in 0..3 {
+        let r = req
+            .try_clone()
+            .ok_or("invalid request")?
+            .send()
+            .await
+            .map_err(|_| "network".to_string())?;
+        let retry = r
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok()?.parse::<f64>().ok());
+        let status = r.status().as_u16();
+        let body = r.json::<Value>().await.unwrap_or(Value::Null);
+        if matches!(status, 429 | 202) && attempt < 2 {
+            let secs = body["retry_after"]
+                .as_f64()
+                .or(retry)
+                .unwrap_or(1.)
+                .max(0.5);
+            if secs > 5. {
+                return Err(format!("Discord {status} deferred"));
+            }
+            tokio::time::sleep(Duration::from_secs_f64(secs + 0.05)).await;
+            continue;
+        }
+        if status != 200 {
+            return Err(format!(
+                "Discord {status}/{}",
+                body["code"].as_u64().unwrap_or_default()
+            ));
+        }
+        return Ok(body);
     }
-    Ok(body)
+    Err("Discord retries exhausted".into())
 }
 async fn search(
     http: &Client,
-    author: Option<&str>,
+    cursor: Option<u64>,
     incremental: bool,
-) -> Result<Vec<Value>, String> {
+) -> Result<(Vec<Value>, Option<u64>), String> {
     let guild = std::env::var("DISCORD_GUILD_ID").map_err(|_| "missing guild".to_string())?;
     let min = if incremental {
         since(120_000)
@@ -115,13 +164,9 @@ async fn search(
         minimum()
     };
     let mut hits = Vec::new();
-    let mut max = None;
-    // Keep the daily scan bounded. On-demand searches filter by author at Discord.
-    for _ in 0..if author.is_some() || incremental {
-        4
-    } else {
-        40
-    } {
+    let mut max = cursor;
+    let mut more = None;
+    for page in 0..3 {
         let mut req = request(http, &format!("guilds/{guild}/messages/search"))?.query(&[
             ("author_type", "user"),
             ("min_id", &min.to_string()),
@@ -129,17 +174,11 @@ async fn search(
             ("sort_by", "timestamp"),
             ("sort_order", "desc"),
         ]);
-        if let Some(id) = author {
-            req = req.query(&[("author_id", id)])
-        }
+
         if let Some(n) = max {
             req = req.query(&[("max_id", n)])
         }
-        let data = match fetch(req).await {
-            Ok(page) => page,
-            Err(e) if max.is_some() && e.starts_with("Discord 429/") => break,
-            Err(e) => return Err(e),
-        };
+        let data = fetch(req).await?;
         let groups = data["messages"].as_array().ok_or("invalid results")?;
         let mut oldest = u64::MAX;
         for m in groups.iter().filter_map(Value::as_array).flatten() {
@@ -154,25 +193,31 @@ async fn search(
                 continue;
             };
             let Ok(n) = id.parse::<u64>() else { continue };
-            if n <= min || max.is_some_and(|upper| n >= upper) || author.is_some_and(|a| a != user)
-            {
+            if n <= min || max.is_some_and(|upper| n >= upper) {
                 continue;
             }
             oldest = oldest.min(n);
-            if candidate(m).is_some() {
-                hits.push(json!([user, channel, id]))
+            if let Some(text) = candidate(m) {
+                hits.push(json!([user, channel, id, score(&text)]))
             }
         }
-        if (author.is_some() && hits.len() >= 3)
-            || oldest == u64::MAX
-            || max == Some(oldest)
-            || data["total_results"].as_u64().unwrap_or_default() <= groups.len() as u64
+        if data["total_results"]
+            .as_u64()
+            .ok_or("missing search count")?
+            <= groups.len() as u64
         {
             break;
         }
+        if oldest == u64::MAX || max == Some(oldest) {
+            return Err("incomplete search".into());
+        }
         max = Some(oldest);
+        if page == 2 && !incremental {
+            more = max;
+        }
     }
-    Ok(hits)
+    hits.sort_by_key(|hit| std::cmp::Reverse(hit[3].as_u64().unwrap_or_default()));
+    Ok((hits, more))
 }
 fn merge(index: &mut Value, recent: &Value, cutoff: u64) {
     if !index.is_object() {
@@ -195,37 +240,57 @@ fn merge(index: &mut Value, recent: &Value, cutoff: u64) {
         index[key] = Value::Array(refs);
     }
 }
-pub async fn refresh(http: &Client, incremental: bool) -> Result<(), String> {
-    let hits = match search(http, None, incremental).await {
-        Err(err) if err == "Discord 403/50001" => {
-            let guild = std::env::var("DISCORD_GUILD_ID").map_err(|_| "missing guild")?;
-            let app = fetch(request(http, "oauth2/applications/@me")?).await?;
-            if app["id"] != APP {
-                return Err("Wrong bot token".into());
-            }
-            if fetch(request(http, &format!("guilds/{guild}"))?)
-                .await
-                .is_err()
-            {
-                return Err("Bot cannot access the configured server".into());
-            }
-            if app["flags"]
-                .as_u64()
-                .is_some_and(|f| f & ((1 << 18) | (1 << 19)) == 0)
-            {
-                return Err("Enable Message Content Intent in the bot settings".into());
-            }
-            return Err("Discord 403/50001: check Read Message History".into());
-        }
-        other => other?,
-    };
-    if incremental && hits.is_empty() {
-        return Ok(());
+pub async fn refresh(http: &Client, incremental: bool) -> Result<bool, String> {
+    if crate::privacy::excluded("", &Value::Null) {
+        return Ok(false);
     }
     let store = Store::new().ok_or("storage")?;
+    let cursor = if incremental {
+        None
+    } else {
+        store.read(http).await.ok_or("read")?.0["scan"]
+            .as_u64()
+            .filter(|id| *id > minimum())
+    };
+    let (hits, more) =
+        match tokio::time::timeout(Duration::from_secs(28), search(http, cursor, incremental))
+            .await
+            .map_err(|_| "search timeout")?
+        {
+            Err(err) if err == "Discord 403/50001" => {
+                let guild = std::env::var("DISCORD_GUILD_ID").map_err(|_| "missing guild")?;
+                let app = fetch(request(http, "oauth2/applications/@me")?).await?;
+                if app["id"] != APP {
+                    return Err("Wrong bot token".into());
+                }
+                if fetch(request(http, &format!("guilds/{guild}"))?)
+                    .await
+                    .is_err()
+                {
+                    return Err("Bot cannot access the configured server".into());
+                }
+                if app["flags"]
+                    .as_u64()
+                    .is_some_and(|f| f & ((1 << 18) | (1 << 19)) == 0)
+                {
+                    return Err("Enable Message Content Intent in the bot settings".into());
+                }
+                return Err("Discord 403/50001: check Read Message History".into());
+            }
+            other => other?,
+        };
+    if incremental && hits.is_empty() {
+        return Ok(false);
+    }
     let mut index = json!({});
+    let mut aliases = Vec::new();
+    let count = hits.len();
     for hit in hits {
         let key = store.key("user", hit[0].as_str().ok_or("author")?);
+        aliases.push((
+            store.legacy("user", hit[0].as_str().ok_or("author")?),
+            key.clone(),
+        ));
         let items = index
             .as_object_mut()
             .unwrap()
@@ -239,18 +304,59 @@ pub async fn refresh(http: &Client, incremental: bool) -> Result<(), String> {
     }
     for _ in 0..3 {
         let (mut state, tag) = store.read(http).await.ok_or("read")?;
-        let mut next = index.clone();
-        if incremental {
-            next = state["mentions"].clone();
-            merge(&mut next, &index, minimum());
+        let before = state.clone();
+        let cutoff = minimum();
+        for (old, key) in &aliases {
+            for field in ["mentions", "removed"] {
+                if let Some(entries) = state[field].as_object_mut() {
+                    if let Some(rows) = entries.remove(old) {
+                        entries.entry(key.clone()).or_insert(rows);
+                    }
+                }
+            }
         }
+        if let Some(map) = state["removed"].as_object_mut() {
+            map.retain(|_, v| {
+                v.as_array_mut().is_some_and(|a| {
+                    a.retain(|id| {
+                        id.as_str()
+                            .and_then(|s| s.parse::<u64>().ok())
+                            .unwrap_or_default()
+                            > cutoff
+                    });
+                    !a.is_empty()
+                })
+            })
+        }
+        if !incremental {
+            if state["scan"].as_u64().filter(|id| *id > cutoff) != cursor {
+                return Err("scan advanced".into());
+            }
+            state["scan"] = json!(more);
+        }
+        let mut next = state["mentions"].clone();
+        merge(&mut next, &index, cutoff);
         filter_removed(&mut next, &state["removed"], minimum());
-        if state["mentions"] == next {
-            return Ok(());
+        if let Some(users) = next.as_object_mut() {
+            users.retain(|k, v| {
+                state["blocked"][k] != true
+                    && v.as_array_mut().is_some_and(|a| {
+                        a.retain(|pair| {
+                            pair[0]
+                                .as_str()
+                                .is_some_and(|ch| !crate::privacy::excluded(ch, &state))
+                        });
+                        !a.is_empty()
+                    })
+            })
         }
         state["mentions"] = next;
+        eprintln!("index candidates={count} changed={}", state != before);
+        if state == before {
+            return Ok(more.is_some());
+        }
         if store.write(http, &state, tag).await.ok_or("write")? {
-            return Ok(());
+            return Ok(more.is_some());
         }
     }
     Err("busy".into())
@@ -273,7 +379,8 @@ fn filter_removed(index: &mut Value, removed: &Value, cutoff: u64) {
         });
     }
 }
-pub fn select(state: &Value, key: &str, channel: &str) -> Option<String> {
+#[cfg(test)]
+fn select(state: &Value, key: &str, channel: &str) -> Option<String> {
     use rand::seq::IteratorRandom;
     state["mentions"][key]
         .as_array()?
@@ -321,6 +428,14 @@ mod tests {
             index,
             json!({"a":[["c","10"],["c","8"],["c","7"]],"b":[["d","9"]]})
         );
+    }
+    #[test]
+    fn rank_specific_over_generic() {
+        assert!(score("I am going to sleep") < 3);
+        assert!(
+            score("I spent three hours shopping but forgot my wallet")
+                > score("I lost my keys again")
+        )
     }
     #[test]
     fn personal_stories_with_or_without_mentions() {

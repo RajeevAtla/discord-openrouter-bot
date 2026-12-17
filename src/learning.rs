@@ -1,3 +1,4 @@
+use hmac::{Hmac, Mac};
 use rand::seq::IndexedRandom;
 use reqwest::Client;
 use serde_json::{json, Value};
@@ -27,14 +28,16 @@ pub fn menu() -> Value {
 fn button(id: &str, label: &str) -> Value {
     json!({"type":2,"style":2,"custom_id":id,"label":label})
 }
-pub fn controls(style: usize) -> Value {
-    json!([{"type":1,"components":[button(&format!("hit:{style}"),"Landed"),button(&format!("miss:{style}"),"Missed"),button("menu","My running jokes")]}])
+pub fn controls(style: usize, model: usize, variant: usize) -> Value {
+    let suffix = format!(":{style}:{model}:{variant}");
+    json!([{"type":1,"components":[button(&format!("hit{suffix}"),"Landed"),button(&format!("miss{suffix}"),"Missed"),button("menu","My running jokes")]}])
 }
 
 pub enum Change {
     Set(Vec<usize>),
     Clear,
     Vote(usize, bool),
+    Rating(usize, bool, usize, usize),
 }
 pub fn parse(event: &Value) -> Option<Change> {
     let data = &event["data"];
@@ -63,7 +66,17 @@ pub fn parse(event: &Value) -> Option<Change> {
                 return None;
             }
             let (action, n) = id.split_once(':')?;
-            let style = n.parse::<usize>().ok()?;
+            let mut fields = n.split(':');
+            let style = fields.next()?.parse::<usize>().ok()?;
+            if let Some(m) = fields.next() {
+                let model = m.parse::<usize>().ok()?;
+                let variant = fields.next()?.parse::<usize>().ok()?;
+                return (style < 3
+                    && model <= 3
+                    && variant <= 1
+                    && matches!(action, "hit" | "miss"))
+                .then_some(Change::Rating(style, action == "hit", model, variant));
+            }
             (style < STYLES.len() && matches!(action, "hit" | "miss"))
                 .then_some(Change::Vote(style, action == "hit"))
         }
@@ -73,6 +86,9 @@ fn weights(state: &Value) -> [f64; 3] {
     let mut scores = [(1.0, 2.0); 3];
     if let Some(votes) = state["votes"].as_array() {
         for vote in votes {
+            if vote[3] == 3 {
+                continue;
+            }
             if let Some((hits, total)) = vote[1].as_u64().and_then(|i| scores.get_mut(i as usize)) {
                 *total += 1.0;
                 if vote[2] == true {
@@ -95,13 +111,16 @@ fn apply(state: &mut Value, key: &str, change: &Change) -> &'static str {
             state["choices"][key] = json!(ids);
             "Saved for your next roast. Use My running jokes to change or clear these."
         }
-        Change::Vote(style, hit) => {
+        Change::Vote(style, hit) | Change::Rating(style, hit, ..) => {
             if !state["votes"].is_array() {
                 state["votes"] = json!([]);
             }
             let votes = state["votes"].as_array_mut().unwrap();
             votes.retain(|v| v[0] != key);
-            votes.push(json!([key, style, hit]));
+            votes.push(match change {
+                Change::Rating(_, _, m, v) => json!([key, style, hit, m, v]),
+                _ => json!([key, style, hit]),
+            });
             if votes.len() > 60 {
                 votes.remove(0);
             }
@@ -112,6 +131,7 @@ fn apply(state: &mut Value, key: &str, change: &Change) -> &'static str {
 
 pub(crate) struct Store {
     token: String,
+    identity: String,
     path: String,
     url: String,
 }
@@ -123,17 +143,43 @@ impl Store {
             return None;
         }
         let guild = std::env::var("DISCORD_GUILD_ID").ok()?;
-        let path = format!("roasts-{:x}.json", Sha256::digest(guild));
+        let path = format!("roasts-{:x}.json", Sha256::digest(&guild));
         let url = format!("https://{store}.private.blob.vercel-storage.com/{path}");
-        Some(Self { token, path, url })
+        let identity = std::env::var("ROAST_ID_KEY")
+            .ok()
+            .filter(|v| v.len() >= 32)
+            .or_else(|| (guild == "integration-test").then(|| "test-only".to_owned()))?;
+        Some(Self {
+            token,
+            path,
+            url,
+            identity,
+        })
     }
     pub(crate) fn key(&self, kind: &str, id: &str) -> String {
+        let mut mac = Hmac::<Sha256>::new_from_slice(self.identity.as_bytes())
+            .expect("HMAC accepts any key size");
+        mac.update(format!("{kind}:{id}").as_bytes());
+        hex::encode(mac.finalize().into_bytes())
+    }
+    pub(crate) fn partition(&self, name: &str) -> Self {
+        let path = format!("{}-{name}.json", self.path.trim_end_matches(".json"));
+        let url = self.url.replace(&self.path, &path);
+        Self {
+            token: self.token.clone(),
+            identity: self.identity.clone(),
+            path,
+            url,
+        }
+    }
+    pub(crate) fn legacy(&self, kind: &str, id: &str) -> String {
         format!(
             "{:x}",
             Sha256::digest(format!("{}:{kind}:{id}", self.token))
         )
     }
     pub(crate) async fn read(&self, http: &Client) -> Option<(Value, Option<String>)> {
+        let start = std::time::Instant::now();
         let r = http
             .get(&self.url)
             // Private Blob's uncached read is needed immediately after edits or deletion.
@@ -143,6 +189,11 @@ impl Store {
             .send()
             .await
             .ok()?;
+        eprintln!(
+            "blob_read status={} ms={}",
+            r.status().as_u16(),
+            start.elapsed().as_millis()
+        );
         if r.status() == 404 {
             return Some((json!({}), None));
         }
@@ -172,23 +223,73 @@ impl Store {
         if let Some(tag) = tag {
             req = req.header("x-if-match", tag)
         }
+        let start = std::time::Instant::now();
         let r = req
             .timeout(Duration::from_secs(4))
             .body(state.to_string())
             .send()
             .await
             .ok()?;
+        eprintln!(
+            "blob_write status={} ms={}",
+            r.status().as_u16(),
+            start.elapsed().as_millis()
+        );
         if r.status().is_success() {
             return Some(true);
         }
         eprintln!("Preferences write HTTP {}", r.status());
-        matches!(r.status().as_u16(), 409 | 412 | 400).then_some(false)
+        if matches!(r.status().as_u16(), 409 | 412 | 400) {
+            tokio::time::sleep(Duration::from_millis(rand::random_range(40..160u64))).await;
+            Some(false)
+        } else {
+            None
+        }
     }
+}
+// Account records migrate lazily. Copy before deleting legacy fields; a failed CAS is safe to retry.
+pub(crate) async fn profile(
+    http: &Client,
+    store: &Store,
+    user: &str,
+    shared: &Value,
+) -> Option<(Store, Value, Option<String>)> {
+    let key = store.key("user", user);
+    let old = store.legacy("user", user);
+    let shard = store.partition(&format!("profile-{key}"));
+    let (mut data, mut tag) = shard.read(http).await?;
+    if ["stories", "choices"]
+        .iter()
+        .any(|k| !shared[*k][&old].is_null())
+    {
+        if tag.is_none() {
+            for field in ["choices", "stories"] {
+                if !shared[field][&old].is_null() {
+                    data[field][&key] = shared[field][&old].clone()
+                }
+            }
+            shard.write(http, &data, None).await?;
+            (data, tag) = shard.read(http).await?;
+            tag.as_ref()?;
+        }
+        for _ in 0..3 {
+            let (mut latest, version) = store.read(http).await?;
+            for field in ["choices", "stories"] {
+                if let Some(map) = latest[field].as_object_mut() {
+                    map.remove(&old);
+                }
+            }
+            if store.write(http, &latest, version).await? {
+                break;
+            }
+        }
+    }
+    Some((shard, data, tag))
 }
 pub async fn save(http: &Client, id: &str, change: Change) -> Option<&'static str> {
     let store = Store::new()?;
     let key = store.key(
-        if matches!(change, Change::Vote(..)) {
+        if matches!(change, Change::Vote(..) | Change::Rating(..)) {
             "vote"
         } else {
             "user"
@@ -196,43 +297,103 @@ pub async fn save(http: &Client, id: &str, change: Change) -> Option<&'static st
         id,
     );
     for _ in 0..3 {
-        let (mut state, tag) = store.read(http).await?;
+        let (shared, version) = store.read(http).await?;
+        let (dest, mut state, tag) = if matches!(change, Change::Vote(..) | Change::Rating(..)) {
+            (None, shared, version)
+        } else {
+            let (s, data, t) = profile(http, &store, id, &shared).await?;
+            (Some(s), data, t)
+        };
         let text = apply(&mut state, &key, &change);
-        if store.write(http, &state, tag).await? {
+        if dest
+            .as_ref()
+            .unwrap_or(&store)
+            .write(http, &state, tag)
+            .await?
+        {
             return Some(text);
         }
     }
     None
 }
-pub async fn pick(http: &Client, target: &str, channel: &str) -> (usize, usize, Option<String>) {
-    let state = async {
-        let store = Store::new()?;
-        let (state, _) = store.read(http).await?;
-        Some((state, store.key("user", target)))
+pub struct Selection {
+    pub topic: usize,
+    pub style: usize,
+    pub story: Option<String>,
+    pub source: String,
+    pub variant: usize,
+}
+pub async fn pick(http: &Client, target: &str, channel: &str, previous: &str) -> Option<Selection> {
+    let store = Store::new()?;
+    let key = store.key("user", target);
+    let (shared, _) = store.read(http).await?;
+    if shared["blocked"][&key] == true || crate::privacy::excluded(channel, &shared) {
+        return None;
     }
-    .await
-    .unwrap_or_default();
-    let automatic = if let Some(id) = crate::mentions::select(&state.0, &state.1, channel) {
-        crate::mentions::source(http, target, channel, &id).await
-    } else {
-        None
-    };
-    let choices = state.0["choices"][&state.1].as_array();
+    let (_, data, _) = profile(http, &store, target, &shared).await?;
+    let mut candidates = Vec::new();
+    if let Some(rows) = shared["mentions"][&key].as_array() {
+        for row in rows {
+            if row[0] == channel {
+                candidates.push((row[1].as_str()?.to_string(), None));
+            }
+        }
+    }
+    if let Some(rows) = data["stories"][&key].as_array() {
+        for row in rows {
+            if let Some(text) = row["text"].as_str().and_then(crate::stories::clean) {
+                candidates.push((row["id"].as_str()?.to_owned(), Some(text)))
+            }
+        }
+    }
+    use rand::seq::SliceRandom;
+    candidates.shuffle(&mut rand::rng());
+    candidates.sort_by_key(|(id, _)| store.key("source", id) == previous);
+    let mut story = None;
+    let mut source = String::new();
+    for (id, manual) in candidates {
+        story = if manual.is_some() {
+            manual
+        } else {
+            crate::mentions::source(http, target, channel, &id).await
+        };
+        if story.is_some() {
+            source = store.key("source", &id);
+            break;
+        }
+    }
     let mut rng = rand::rng();
-    let topic = choices
+    let topic = data["choices"][&key]
+        .as_array()
         .and_then(|c| c.choose(&mut rng))
         .and_then(Value::as_u64)
         .map(|n| n as usize)
         .filter(|n| *n < topics().count())
         .unwrap_or_else(|| rand::random_range(0..topics().count()));
-    let w = weights(&state.0);
+    let w = weights(&shared);
     let style = *[0usize, 1, 2].choose_weighted(&mut rng, |i| w[*i]).unwrap();
-    let story = state.0["stories"][&state.1]
-        .as_array()
-        .and_then(|items| items.choose(&mut rng))
-        .and_then(|item| item["text"].as_str())
-        .and_then(crate::stories::clean);
-    (topic, style, automatic.or(story))
+    let mut variants = [(1., 2.); 2];
+    for vote in shared["votes"].as_array().into_iter().flatten() {
+        if vote[3] == 3 {
+            continue;
+        }
+        if let Some((hit, n)) = vote[4].as_u64().and_then(|v| variants.get_mut(v as usize)) {
+            *n += 1.;
+            if vote[2] == true {
+                *hit += 1.
+            }
+        }
+    }
+    let variant = *[0usize, 1]
+        .choose_weighted(&mut rng, |i| variants[*i].0 / variants[*i].1 + 0.05)
+        .unwrap();
+    Some(Selection {
+        variant,
+        topic,
+        style,
+        story,
+        source,
+    })
 }
 
 #[cfg(test)]
@@ -252,6 +413,18 @@ mod tests {
         assert_eq!(store.write(&http, &data, etag).await, Some(true));
         let (actual, tag) = store.read(&http).await.unwrap();
         assert_eq!(actual, data);
+        let a = json!({"writer":1});
+        let b = json!({"writer":2});
+        let (left, right) = tokio::join!(
+            store.write(&http, &a, tag.clone()),
+            store.write(&http, &b, tag)
+        );
+        assert!(matches!(
+            (left, right),
+            (Some(true), Some(false)) | (Some(false), Some(true))
+        ));
+        let (winner, tag) = store.read(&http).await.unwrap();
+        assert_eq!(winner, if left == Some(true) { a } else { b });
         assert_eq!(store.write(&http, &json!({}), tag).await, Some(true));
         assert_eq!(store.read(&http).await.unwrap().0, json!({}));
         use crate::stories::{manage, Action};
@@ -268,18 +441,29 @@ mod tests {
         .unwrap();
         assert_eq!(result["embeds"][0]["fields"][0]["value"], sample);
         assert_eq!(
-            pick(&http, "test", "channel").await.2.as_deref(),
+            pick(&http, "test", "channel", "")
+                .await
+                .unwrap()
+                .story
+                .as_deref(),
             Some(sample)
         );
-        assert_eq!(pick(&http, "other", "channel").await.2, None);
+        assert_eq!(
+            pick(&http, "other", "channel", "").await.unwrap().story,
+            None
+        );
         let (state, _) = store.read(&http).await.unwrap();
+        let (_, state, _) = profile(&http, &store, "test", &state).await.unwrap();
         let id = state["stories"][store.key("user", "test")][0]["id"]
             .as_str()
             .unwrap();
         manage(&http, "test", Action::Delete(id.to_owned()))
             .await
             .unwrap();
-        assert_eq!(pick(&http, "test", "channel").await.2, None);
+        assert_eq!(
+            pick(&http, "test", "channel", "").await.unwrap().story,
+            None
+        );
         let (state, tag) = store.read(&http).await.unwrap();
         assert!(!state.to_string().contains(sample));
         assert_eq!(store.write(&http, &json!({}), tag).await, Some(true));

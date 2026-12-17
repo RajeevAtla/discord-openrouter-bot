@@ -4,7 +4,7 @@ use reqwest::Client;
 use roast::learning;
 use roast::mentions;
 use roast::stories::{self, Action};
-use roast::APP;
+use roast::{generation, ops, privacy, APP};
 use serde_json::{json, Value};
 use std::{
     sync::LazyLock,
@@ -13,7 +13,7 @@ use std::{
 use vercel_runtime::{run, service_fn, AppState, Error, Request, Response, ResponseBody};
 
 const KEY: &str = "38a68aa928c600231c2b6da80a4a5d971afb1e8db4f58377884e12207c0b5adb";
-const MODEL: &str = "nvidia/nemotron-3-ultra-550b-a55b:free";
+const MODEL: &str = generation::MODELS[0];
 static HTTP: LazyLock<Client> = LazyLock::new(Client::new);
 
 #[tokio::main]
@@ -48,7 +48,10 @@ fn response(status: u16, data: Value) -> Reply {
 
 async fn handler(req: Request, state: AppState) -> Reply {
     if req.method() == "GET"
-        && matches!(req.uri().query(), Some("mentions=1" | "tick=1" | "probe=1"))
+        && matches!(
+            req.uri().query(),
+            Some("mentions=1" | "tick=1" | "tick=2" | "probe=1" | "health=1")
+        )
     {
         let Ok(secret) = std::env::var("CRON_SECRET") else {
             return response(401, Value::Null);
@@ -61,19 +64,44 @@ async fn handler(req: Request, state: AppState) -> Reply {
         {
             return response(401, Value::Null);
         }
+        if req.uri().query() == Some("health=1") {
+            return match ops::report(&HTTP).await {
+                Some(data) => response(200, data),
+                None => response(503, json!({"storage":"unavailable"})),
+            };
+        }
         if req.uri().query() == Some("probe=1") {
             let ok = matches!(
                 tokio::time::timeout(
                     Duration::from_secs(34),
-                    generate(0, 0, Some("I drove to the gym and forgot my shoes."))
+                    generate(
+                        0,
+                        0,
+                        Some("I drove to the gym and forgot my shoes."),
+                        0,
+                        None
+                    )
                 )
                 .await,
                 Ok(Some(_))
             );
             return response(if ok { 200 } else { 502 }, json!({"generated":ok}));
         }
-        return match mentions::refresh(&HTTP, req.uri().query() == Some("tick=1")).await {
-            Ok(()) => response(200, json!({"ok":true})),
+        return match mentions::refresh(&HTTP, req.uri().query() != Some("mentions=1")).await {
+            Ok(more) => {
+                // Workers already queued before heartbeat support call the v1 endpoint.
+                if req.uri().query() == Some("tick=1") {
+                    if let Ok(host) = std::env::var("VERCEL_PROJECT_PRODUCTION_URL") {
+                        let _ = HTTP
+                            .get(format!("https://{host}/api/health?beat=1"))
+                            .bearer_auth(secret.trim())
+                            .timeout(Duration::from_secs(3))
+                            .send()
+                            .await;
+                    }
+                }
+                response(200, json!({"ok":true,"more":more}))
+            }
             Err(reason) => {
                 eprintln!("Mention refresh failed: {reason}");
                 response(502, json!({"error":reason}))
@@ -133,9 +161,14 @@ async fn handler(req: Request, state: AppState) -> Reply {
     if event["type"] == 3 {
         return component(&event, state);
     }
+    let request = event["id"].as_str().unwrap_or_default().to_owned();
+    let caller = event["member"]["user"]["id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
     let channel = event["channel_id"].as_str().unwrap_or_default().to_owned();
     dispatch(event, state, move |token, target| {
-        finish(token, target, channel)
+        finish(token, target, channel, request, caller)
     })
 }
 
@@ -223,22 +256,66 @@ fn personal_request(text: &str, instruction: &str) -> Value {
         {"role":"user","content":json!({"story":text}).to_string()}]);
     body
 }
-async fn generate(topic: usize, style: usize, story: Option<&str>) -> Option<String> {
-    let Some(text) = story else {
-        return complete(payload(topic, style)?).await;
+async fn generate(
+    topic: usize,
+    style: usize,
+    story: Option<&str>,
+    variant: usize,
+    lease: Option<&ops::Lease>,
+) -> Option<generation::Roast> {
+    let mut body = if let Some(text) = story {
+        let instruction=format!("{}\n{}\nUse this harmless incident as the premise. Avoid sensitive details. Don't invent other incidents. Do not quote the story.",include_str!("../prompt.txt"),learning::STYLES.get(style)?);
+        personal_request(text, &instruction)
+    } else {
+        payload(topic, style)?
     };
-    let instruction=format!("{}\n{}\nUse this harmless incident as the premise. Skip personal or sensitive details. Don't invent other incidents. Do not quote the full story.",include_str!("../prompt.txt"),learning::STYLES.get(style)?);
-    let result = complete(personal_request(text, &instruction)).await?;
-    stories::clean(&result).filter(|j| !j.to_lowercase().contains(&text.to_lowercase()))
+    if variant == 1 {
+        body["messages"][0]["content"]=json!(format!("{} End with one concrete detail a close friend would recognize. Keep it under 19 words.",body["messages"][0]["content"].as_str()?))
+    }
+    generation::generate(&HTTP, body, story, lease).await
 }
 fn component(event: &Value, state: AppState) -> Reply {
     if event["data"]["custom_id"] == "menu" {
-        return private(learning::menu());
+        let mut menu = learning::menu();
+        privacy::buttons(&mut menu, privacy::admin(event));
+        return private(menu);
+    }
+    if let Some(op) = event["data"]["custom_id"]
+        .as_str()
+        .and_then(|id| id.strip_prefix("privacy:"))
+    {
+        let admin = privacy::admin(event);
+        if op == "admin" && admin {
+            return private(privacy::panel());
+        }
+        let (Some(user), Some(channel), Some(token)) = (
+            event["member"]["user"]["id"].as_str(),
+            event["channel_id"].as_str(),
+            event["token"].as_str(),
+        ) else {
+            return response(400, Value::Null);
+        };
+        let (user, channel, token, op) = (
+            user.to_owned(),
+            channel.to_owned(),
+            token.to_owned(),
+            op.to_owned(),
+        );
+        state.wait_until(async move {
+            let text = privacy::change(&HTTP, &user, &channel, &op, admin)
+                .await
+                .unwrap_or("Unable to change this setting.");
+            edit(&token, json!({"content":text})).await;
+        });
+        return response(200, json!({"type":5,"data":{"flags":64}}));
     }
     let Some(change) = learning::parse(event) else {
         return private(json!({"content":"Only the person roasted can rate this one."}));
     };
-    let key = if matches!(change, learning::Change::Vote(..)) {
+    let key = if matches!(
+        change,
+        learning::Change::Vote(..) | learning::Change::Rating(..)
+    ) {
         &event["message"]["id"]
     } else {
         &event["member"]["user"]["id"]
@@ -304,25 +381,6 @@ fn payload(topic: usize, style: usize) -> Option<Value> {
     }))
 }
 
-async fn complete(body: Value) -> Option<String> {
-    let key = std::env::var("OPENROUTER_API_KEY").ok()?;
-    let res = HTTP
-        .post("https://openrouter.ai/api/v1/chat/completions")
-        .bearer_auth(key.trim())
-        .json(&body)
-        .send()
-        .await
-        .ok()?;
-    if !res.status().is_success() {
-        eprintln!("OpenRouter HTTP {}", res.status());
-        return None;
-    }
-    let data: Value = res.json().await.ok()?;
-    let choice = &data["choices"][0];
-    let text = choice["message"]["content"].as_str()?.trim();
-    (!text.is_empty() && choice["finish_reason"] == "stop").then(|| text.to_owned())
-}
-
 fn message(target: &str, joke: &str) -> Value {
     let mut content = format!("<@{target}> {joke}");
     let mut units = 0;
@@ -335,27 +393,72 @@ fn message(target: &str, joke: &str) -> Value {
     json!({"content":content,"allowed_mentions":{"parse":[]}})
 }
 
-async fn finish(token: String, target: String, channel: String) {
-    let (topic, style, story) = learning::pick(&HTTP, &target, &channel).await;
-    let joke = tokio::time::timeout(
-        Duration::from_secs(34),
-        generate(topic, style, story.as_deref()),
+async fn finish(token: String, target: String, channel: String, id: String, caller: String) {
+    let start = std::time::Instant::now();
+    let lease = match tokio::time::timeout(
+        Duration::from_secs(5),
+        ops::reserve(&HTTP, &id, &caller, &target),
+    )
+    .await
+    .unwrap_or(Err(ops::OFFLINE))
+    {
+        Ok(l) => l,
+        Err("") => return,
+        Err(reason) => {
+            edit(&token, json!({"content":reason})).await;
+            return;
+        }
+    };
+    let selection = tokio::time::timeout(
+        Duration::from_secs(10),
+        learning::pick(&HTTP, &target, &channel, &lease.previous),
     )
     .await
     .ok()
     .flatten();
-    let body = if let Some(joke) = joke {
-        let mut body = message(&target, &joke);
-        body["components"] = learning::controls(style);
-        body
-    } else {
-        eprintln!("No usable free response");
-        json!({"content":"The roast machine took the night off. Try again later.","components":[{"type":1,"components":[{"type":2,"style":2,"custom_id":"menu","label":"My running jokes"}]}]})
+    let Some(s) = selection else {
+        edit(
+            &token,
+            json!({"content":"Roasting is unavailable here or for this member."}),
+        )
+        .await;
+        lease.release(&HTTP, None).await;
+        return;
     };
-    edit(&token, body).await;
+    let roast = tokio::time::timeout(
+        Duration::from_secs(24),
+        generate(
+            s.topic,
+            s.style,
+            s.story.as_deref(),
+            s.variant,
+            Some(&lease),
+        ),
+    )
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or_else(|| generation::Roast::local(&lease, vec![]));
+    let mut body = message(&target, &roast.text);
+    body["components"] = learning::controls(s.style, roast.model, s.variant);
+    let delivered = edit(&token, body).await;
+    let ms = start.elapsed().as_millis() as u64;
+    eprintln!("roast delivered={delivered} model={} ms={ms}", roast.name());
+    let outcome = ops::Outcome {
+        source: &s.source,
+        model: roast.name(),
+        text: &roast.text,
+        ms,
+        tokens: roast.tokens,
+        failures: &roast.failures,
+        delivered,
+    };
+    if lease.release(&HTTP, Some(outcome)).await.is_none() {
+        eprintln!("operations commit failed")
+    }
 }
 
-async fn edit(token: &str, body: Value) {
+async fn edit(token: &str, body: Value) -> bool {
     let mut url =
         reqwest::Url::parse(&format!("https://discord.com/api/v10/webhooks/{APP}")).unwrap();
     url.path_segments_mut()
@@ -364,20 +467,33 @@ async fn edit(token: &str, body: Value) {
     for attempt in 0..2 {
         match HTTP
             .patch(url.clone())
-            .timeout(Duration::from_secs(7))
+            .timeout(Duration::from_secs(4))
             .json(&body)
             .send()
             .await
         {
-            Ok(r) if r.status().is_success() => return,
+            Ok(r) if r.status().is_success() => return true,
+            Ok(r) if r.status().as_u16() == 429 && attempt == 0 => {
+                let delay = r
+                    .json::<Value>()
+                    .await
+                    .ok()
+                    .and_then(|v| v["retry_after"].as_f64())
+                    .unwrap_or(1.);
+                if !(0.0..=3.).contains(&delay) {
+                    return false;
+                }
+                tokio::time::sleep(Duration::from_secs_f64(delay + 0.05)).await
+            }
             Ok(r) if !r.status().is_server_error() => {
                 eprintln!("Discord HTTP {}", r.status());
-                return;
+                return false;
             }
             _ if attempt == 0 => tokio::time::sleep(Duration::from_millis(400)).await,
             _ => eprintln!("Discord edit failed"),
         }
     }
+    false
 }
 
 #[cfg(test)]

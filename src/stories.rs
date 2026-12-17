@@ -9,7 +9,8 @@ pub const MAX: usize = 180;
 pub fn clean(raw: &str) -> Option<String> {
     let text = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     let lower = text.to_ascii_lowercase();
-    if !(8..=MAX).contains(&text.encode_utf16().count())
+    if crate::privacy::sensitive(&text)
+        || !(8..=MAX).contains(&text.encode_utf16().count())
         || text.contains(['@', '<', '>', '`'])
         || lower.contains("http")
         || lower.contains("discord.gg")
@@ -100,6 +101,10 @@ pub fn list(state: &Value, key: &str) -> Value {
                 ));
         }
     }
+    result["components"][0]["components"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"type":2,"style":2,"custom_id":"menu","label":"Privacy and preferences"}));
     result["content"]=json!(format!("**My anecdotes** • {} manual · {} automatic\nManual entries work server-wide. Automatic entries use recent messages in their original channel for up to 48 hours. OpenRouter providers may retain and use selected text. Removing an entry stops future use by the bot.\n{}",fields.len(),links.len(),links.join(" · ")));
     result
 }
@@ -172,15 +177,29 @@ pub async fn manage(http: &Client, user: &str, action: Action) -> Option<Value> 
     let store = Store::new()?;
     let key = store.key("user", user);
     for _ in 0..3 {
-        let (mut state, tag) = store.read(http).await?;
-        if matches!(action, Action::List) {
-            return Some(list(&state, &key));
+        let (mut shared, version) = store.read(http).await?;
+        let (shard, mut personal, revision) =
+            crate::learning::profile(http, &store, user, &shared).await?;
+        let viewing = matches!(action, Action::List);
+        let (dest, state, tag) = if matches!(action, Action::Remove(_)) {
+            (&store, &mut shared, version)
+        } else {
+            (&shard, &mut personal, revision)
+        };
+        if !viewing {
+            if let Err(detail) = update(state, &key, &action) {
+                return Some(notice(detail));
+            }
+            if !dest.write(http, state, tag).await? {
+                continue;
+            }
         }
-        if let Err(detail) = update(&mut state, &key, &action) {
-            return Some(notice(detail));
+        personal["mentions"][&key] = shared["mentions"][&key].clone();
+        let mut result = list(&personal, &key);
+        if viewing {
+            return Some(result);
         }
-        if store.write(http, &state, tag).await? {
-            let mut result = list(&state, &key);
+        {
             let verb = if matches!(action, Action::Delete(_) | Action::Remove(_)) {
                 "Deleted."
             } else {
